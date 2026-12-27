@@ -1,80 +1,95 @@
 namespace ddb_blood
 
 pub fn usage() -> str {
-    "ddb (Blood rewrite, phase 1: local hash-v5 only)\n  blood run -- backup  --from SRC --to DEST [--set-name NAME] [--exclude PATTERN]...\n  blood run -- restore --to DEST --output DIR [--set-name NAME] [--when current|STAMP]\n  blood run -- verify  --to DEST [--set-name NAME] [--when current|STAMP]\n"
+    """
+ddb (Blood rewrite, phase 1: local hash-v5 only)
+  blood run -- backup  --from SRC --to DEST [--set-name NAME] [--exclude PATTERN]...
+  blood run -- restore --to DEST --output DIR [--set-name NAME] [--when current|STAMP]
+  blood run -- verify  --to DEST [--set-name NAME] [--when current|STAMP]
+"""
 }
 
 pub struct Options {
     pub command: str
-    pub from: str
-    pub to: str
-    pub output: str
-    pub setname: str
+    pub source_dir: str
+    pub destination: str
+    pub output_dir: str
+    pub set_name: str
     pub when: str
     pub excludes: Vec<str>
 }
 
-pub fn parse_args(args: Vec<str>) -> Options {
-    let opts = Options {
+// .None means the arguments were not understood: an unknown flag, a flag
+// with no value, a value that is itself a flag, or an extra positional
+// argument. Silently ignoring any of those could back up the wrong
+// directory while looking successful.
+pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
+    let options = Options {
         command: "",
-        from: "",
-        to: "",
-        output: "",
-        setname: "default",
+        source_dir: "",
+        destination: "",
+        output_dir: "",
+        set_name: "default",
         when: "current",
         excludes: [],
     }
-    let i: u64 = 0
-    while i < args.len() {
-        let arg = args[i]
-        if arg == "--from" && i + 1 < args.len() {
-            opts.from = args[i + 1].clone()
-            i += 2
+    let argument_index: u64 = 0
+    while argument_index < arguments.len() {
+        let argument = arguments[argument_index]
+        if argument.starts_with("--") {
+            if argument_index + 1 >= arguments.len() {
+                return .None
+            }
+            let flag_value = arguments[argument_index + 1]
+            if flag_value.starts_with("--") {
+                return .None
+            }
+            match argument {
+                "--from" => options.source_dir = flag_value.clone(),
+                "--to" => options.destination = flag_value.clone(),
+                "--output" => options.output_dir = flag_value.clone(),
+                "--set-name" => options.set_name = flag_value.clone(),
+                "--when" => options.when = flag_value.clone(),
+                "--exclude" => options.excludes.push(flag_value.clone()),
+                _ => return .None,
+            }
+            argument_index += 2
             continue
         }
-        if arg == "--to" && i + 1 < args.len() {
-            opts.to = args[i + 1].clone()
-            i += 2
-            continue
+        if !options.command.is_empty() {
+            return .None
         }
-        if arg == "--output" && i + 1 < args.len() {
-            opts.output = args[i + 1].clone()
-            i += 2
-            continue
-        }
-        if arg == "--set-name" && i + 1 < args.len() {
-            opts.setname = args[i + 1].clone()
-            i += 2
-            continue
-        }
-        if arg == "--when" && i + 1 < args.len() {
-            opts.when = args[i + 1].clone()
-            i += 2
-            continue
-        }
-        if arg == "--exclude" && i + 1 < args.len() {
-            opts.excludes.push(args[i + 1].clone())
-            i += 2
-            continue
-        }
-        if opts.command.is_empty() {
-            opts.command = arg.clone()
-        }
-        i += 1
+        options.command = argument.clone()
+        argument_index += 1
     }
-    opts
+    .Some(options)
 }
 
-pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    let opts = parse_args(args)
-    if opts.command == "backup" && !opts.from.is_empty() && !opts.to.is_empty() {
-        return backup(opts.from, opts.to, opts.setname, opts.excludes)?
+pub fn run(arguments: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let .Some(options) = parse_args(arguments) else {
+        std.sys.Stdio.eprintln(usage())
+        return 2
     }
-    if opts.command == "restore" && !opts.to.is_empty() && !opts.output.is_empty() {
-        return restore(opts)?
+    if options.command == "backup" {
+        if options.source_dir.is_empty() || options.destination.is_empty() {
+            std.sys.Stdio.eprintln("error: backup needs --from SRC --to DEST")
+            return 2
+        }
+        return backup(options.source_dir, options.destination, options.set_name, options.excludes)?
     }
-    if opts.command == "verify" && !opts.to.is_empty() {
-        return verify(opts)?
+    if options.command == "restore" {
+        if options.destination.is_empty() || options.output_dir.is_empty() {
+            std.sys.Stdio.eprintln("error: restore needs --to DEST --output DIR")
+            return 2
+        }
+        return restore(options)?
+    }
+    if options.command == "verify" {
+        if options.destination.is_empty() {
+            std.sys.Stdio.eprintln("error: verify needs --to DEST")
+            return 2
+        }
+        return verify(options)?
     }
     std.sys.Stdio.eprintln(usage())
     2
@@ -87,10 +102,20 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
 }
 
 test "parse args" {
-    let opts = parse_args(["backup", "--from", "/src", "--to", "/dest", "--exclude", "*.log"])
-    assert opts.command == "backup"
-    assert opts.from == "/src"
-    assert opts.to == "/dest"
-    assert opts.setname == "default"
-    assert opts.excludes.len() == 1
+    let .Some(options) = parse_args(["backup", "--from", "/src", "--to", "/dest", "--exclude", "*.log"]) else { assert false }
+    assert options.command == "backup"
+    assert options.source_dir == "/src"
+    assert options.destination == "/dest"
+    assert options.output_dir == ""
+    assert options.set_name == "default"
+    assert options.when == "current"
+    assert options.excludes.len() == 1
+    assert options.excludes[0] == "*.log"
+}
+
+test "parse args rejects nonsense" {
+    assert parse_args(["backup", "--from"]).is_none()
+    assert parse_args(["backup", "--from", "--to", "/dest"]).is_none()
+    assert parse_args(["backup", "--frobnicate", "x"]).is_none()
+    assert parse_args(["backup", "extra"]).is_none()
 }

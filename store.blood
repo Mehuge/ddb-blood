@@ -1,72 +1,131 @@
 namespace ddb_blood
 
-// hash-v5 blob layout: <dest>/files.db/aa/bb/<rest-of-hash>.<size>
+// hash-v5 blob layout: <destination>/files.db/aa/bb/<rest-of-hash>.<size>
 // where aa/bb are the first 4 hex digits of the SHA-256, size is the
 // uncompressed byte count, and the blob body is a plain gzip stream
 // (Node zlib.createGzip() defaults; any gzip reader can read it).
-pub fn blob_path(dest: str, hash: str, size: u64) -> str {
-    "${dest}/files.db/${hash[0..2]}/${hash[2..4]}/${hash[4..hash.len()]}.$size"
+// Callers must pass a real SHA-256 hex hash (parse_entry enforces it for
+// index entries); the slicing below assumes at least 4 characters.
+pub fn blob_path(destination: str, hash: str, size: u64) -> str {
+    "${destination}/files.db/${hash[0..2]}/${hash[2..4]}/${hash[4..hash.len()]}.$size"
 }
 
-pub fn blob_dir(dest: str, hash: str) -> str {
-    "${dest}/files.db/${hash[0..2]}/${hash[2..4]}"
+pub fn blob_dir(destination: str, hash: str) -> str {
+    "${destination}/files.db/${hash[0..2]}/${hash[2..4]}"
 }
 
-pub fn index_path(dest: str, setname: str, when: str) -> str {
-    "${dest}/backups/${setname}.${when}"
+pub fn index_path(destination: str, set_name: str, when: str) -> str {
+    "${destination}/backups/${set_name}.${when}"
+}
+
+// A set name or instance stamp becomes part of a file name under
+// backups/, so it must not be able to escape that directory.
+pub fn is_safe_instance_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false
+    }
+    !name.contains("/") && !name.contains("\\")
+}
+
+@derive(std.Json)
+pub struct StoreConfig {
+    pub version: u64
+    pub fstype: str
+    pub saved: str
+}
+
+pub fn is_hash_v5_config(config_text: str) -> bool {
+    let decoded = try std.json.decode<StoreConfig>(config_text)
+    if decoded is .Ok(config) {
+        return config.fstype == "hash-v5"
+    }
+    false
 }
 
 // Initialise a destination like Node LocalBackup.connect(create=true):
 // files.db/, backups/, config.json {"version":1,"fstype":"hash-v5","saved":...}
-// Returns false if an existing config names a different fstype.
-pub fn open_store(dest: str, create: bool) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+// Returns false if there is no config or it names a different fstype.
+// IO errors (permissions etc.) propagate instead of being read as
+// "does not exist", which could otherwise overwrite a real config.
+pub fn open_store(destination: str, create: bool) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let config_path = "${destination}/config.json"
     if create {
-        std.sys.Fs.make_dir_all("${dest}/files.db")?
-        std.sys.Fs.make_dir_all("${dest}/backups")?
-        let config = "${dest}/config.json"
-        if !(std.sys.Fs.exists(config) ?? false) {
+        std.sys.Fs.make_dir_all("${destination}/files.db")?
+        std.sys.Fs.make_dir_all("${destination}/backups")?
+        if !std.sys.Fs.exists(config_path)? {
             let saved = iso_millis(std.sys.Clock.wall())
-            std.sys.write_text(config, "{\"version\":1,\"fstype\":\"hash-v5\",\"saved\":\"$saved\"}")?
+            std.sys.write_text(config_path, "{\"version\":1,\"fstype\":\"hash-v5\",\"saved\":\"$saved\"}")?
             return true
         }
     }
-    let text = std.sys.Fs.read_text("${dest}/config.json")?
-    text.contains("hash-v5")
-}
-
-// Store data as a gzip blob if absent. Returns true if newly stored.
-pub fn put_blob(dest: str, data: [u8], hash: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    let path = blob_path(dest, hash, data.len())
-    if std.sys.Fs.exists(path) ?? false {
+    if !std.sys.Fs.exists(config_path)? {
         return false
     }
-    std.sys.Fs.make_dir_all(blob_dir(dest, hash))?
-    std.sys.Fs.write(path, std.compress.gzip.compress(data))?
+    let config_text = std.sys.Fs.read_text(config_path)?
+    is_hash_v5_config(config_text)
+}
+
+// open_store plus the error message every command prints the same way.
+pub fn require_store(destination: str, create: bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if open_store(destination, create)? {
+        return true
+    }
+    std.sys.Stdio.eprintln("error: $destination is not a hash-v5 destination")
+    false
+}
+
+// Store bytes as a gzip blob. Returns true if a blob was written.
+// An existing blob is only trusted after checking it decompresses to
+// bytes with the right hash; a corrupt leftover (e.g. from an
+// interrupted earlier backup) is rewritten instead of being deduped
+// against forever.
+pub fn put_blob(destination: str, bytes: [u8], hash: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = blob_path(destination, hash, bytes.len())
+    if std.sys.Fs.exists(path)? {
+        let existing = read_blob(destination, hash, bytes.len())?
+        if existing is .Some(existing_bytes) && sha256_hex(existing_bytes) == hash {
+            return false
+        }
+    }
+    std.sys.Fs.make_dir_all(blob_dir(destination, hash))?
+    std.sys.Fs.write(path, std.compress.gzip.compress(bytes))?
     true
 }
 
-// None means the blob is not valid gzip (corrupt), as opposed to an IO error.
-pub fn read_blob(dest: str, hash: str, size: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let packed = std.sys.Fs.read(blob_path(dest, hash, size))?
-    let cap = size
-    if cap == 0 {
-        cap = 1
+// .None means the blob is not valid gzip (corrupt), as opposed to an IO
+// error, which propagates. A corrupt blob for an empty file is still
+// corrupt, even though the empty bytes would hash correctly.
+pub fn read_blob(destination: str, hash: str, size: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let compressed_bytes = std.sys.Fs.read(blob_path(destination, hash, size))?
+    let output_capacity = size
+    if output_capacity == 0 {
+        output_capacity = 1
     }
-    let data = std.compress.gzip.decompress(packed, cap) ?? []
-    if data.is_empty() && size > 0 {
-        return .None
+    let decompressed = try std.compress.gzip.decompress(compressed_bytes, output_capacity)
+    if decompressed is .Ok(bytes) {
+        return .Some(bytes)
     }
-    .Some(data)
+    .None
 }
 
 test "blob path layout" {
     let hash = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899"
-    assert blob_path("/dest", hash, 42) == "/dest/files.db/aa/bb/ccddeeff00112233445566778899aabbccddeeff00112233445566778899.42"
+    assert blob_path("/destination", hash, 42) == "/destination/files.db/aa/bb/ccddeeff00112233445566778899aabbccddeeff00112233445566778899.42"
 }
 
 test "gzip roundtrip" {
-    let data = std.bytes.of_str("hello hello hello")
-    let packed = std.compress.gzip.compress(data)
-    let back = std.compress.gzip.decompress(packed, 1000)?
-    assert sha256_hex(back) == sha256_hex(data)
+    let original_bytes = std.bytes.of_str("hello hello hello")
+    let compressed_bytes = std.compress.gzip.compress(original_bytes)
+    let decompressed_bytes = std.compress.gzip.decompress(compressed_bytes, original_bytes.len())?
+    assert decompressed_bytes == original_bytes
+}
+
+test "store config check" {
+    assert is_hash_v5_config("{\"version\":1,\"fstype\":\"hash-v5\",\"saved\":\"2026-12-27T10:00:00.000Z\"}")
+    assert !is_hash_v5_config("{\"version\":1,\"fstype\":\"other\",\"saved\":\"hash-v5\"}")
+    assert !is_hash_v5_config("not json hash-v5")
+    assert is_safe_instance_name("default")
+    assert is_safe_instance_name("20261227T101034123Z")
+    assert !is_safe_instance_name("../escape")
+    assert !is_safe_instance_name("a/b")
 }

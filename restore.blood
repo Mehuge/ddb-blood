@@ -1,100 +1,128 @@
 namespace ddb_blood
 
-pub fn read_index(dest: str, setname: str, when: str) -> Vec<Entry> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let text = std.sys.Fs.read_text(index_path(dest, setname, when))?
+// Header lines (V2 ..., SOURCE ...) are skipped; anything else that is
+// not a well-formed D/F entry fails the whole read, so a corrupt index
+// cannot make restore/verify silently miss files and report success.
+pub fn read_index(destination: str, set_name: str, when: str) -> Vec<Entry> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let index_text = std.sys.Fs.read_text(index_path(destination, set_name, when))?
     let entries: Vec<Entry> = []
-    let lines = text.lines()
-    for i in 0..lines.len() {
-        let entry = parse_entry(lines[i])
-        if entry.is_some() {
-            entries.push(entry ?? Entry { kind: "?", mode: "", ctime: "", mtime: "", size: 0, hash: "", variant: 0, path: "" })
+    for line in index_text.lines() {
+        if line.is_empty() || line.starts_with("V2 ") || line.starts_with("SOURCE ") {
+            continue
         }
+        let .Some(entry) = parse_entry(line) else {
+            std.sys.Stdio.eprintln("error: malformed index line: $line")
+            fail std.Malformed { at: 0 }
+        }
+        entries.push(entry)
     }
     entries
 }
 
-pub fn parent_of(path: str) -> str {
-    let parts = path.split("/")
-    if parts.len() <= 1 {
+pub fn parent_path(path: str) -> str {
+    let components = path.split("/")
+    if components.len() <= 1 {
         return ""
     }
-    let out = parts[0].clone()
-    for i in 1..parts.len() - 1 {
-        out.push("/")
-        out.push(parts[i])
-    }
-    out
+    std.text.join(components.slice(0, components.len() - 1), "/")
 }
 
-pub fn restore(opts: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    if !open_store(opts.to, false)? {
-        std.sys.Stdio.eprintln("error: ${opts.to} is not a hash-v5 destination")
+pub enum BlobCheck {
+    Missing,
+    Corrupt,
+    Good { bytes: Vec<u8> },
+}
+
+// One place decides what a good blob is, so restore and verify cannot
+// drift apart: present, valid gzip, right length, right hash.
+pub fn check_blob(destination: str, entry: Entry) -> BlobCheck needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(blob_path(destination, entry.hash, entry.size))? {
+        return .Missing
+    }
+    let blob_bytes = read_blob(destination, entry.hash, entry.size)?
+    if blob_bytes is .Some(bytes) {
+        if bytes.len() != entry.size || sha256_hex(bytes) != entry.hash {
+            return .Corrupt
+        }
+        return .Good { bytes: bytes }
+    }
+    .Corrupt
+}
+
+pub fn restore(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if !is_safe_instance_name(options.set_name) || !is_safe_instance_name(options.when) {
+        std.sys.Stdio.eprintln("error: unsafe set name or instance stamp")
+        return 2
+    }
+    if !require_store(options.destination, false)? {
         return 1
     }
-    let entries = read_index(opts.to, opts.setname, opts.when)?
-    std.sys.Fs.make_dir_all(opts.output)?
-    let restored: u64 = 0
-    let bad: u64 = 0
-    for i in 0..entries.len() {
-        let e = entries[i]
-        if e.kind == "D" {
-            std.sys.Fs.make_dir_all(join_path(opts.output, e.path))?
+    let entries = read_index(options.destination, options.set_name, options.when)?
+    std.sys.Fs.make_dir_all(options.output_dir)?
+    let restored_count: u64 = 0
+    let corrupt_count: u64 = 0
+    for entry in entries {
+        if entry.kind == "D" {
+            std.sys.Fs.make_dir_all(join_path(options.output_dir, entry.path))?
             continue
         }
-        if e.kind != "F" {
+        let checked_blob = check_blob(options.destination, entry)?
+        if checked_blob is .Good(bytes) {
+            let parent = parent_path(entry.path)
+            if !parent.is_empty() {
+                std.sys.Fs.make_dir_all(join_path(options.output_dir, parent))?
+            }
+            std.sys.Fs.write(join_path(options.output_dir, entry.path), bytes)?
+            restored_count += 1
             continue
         }
-        let maybe = read_blob(opts.to, e.hash, e.size)?
-        let data = maybe ?? []
-        if maybe.is_none() || data.len() != e.size || sha256_hex(data) != e.hash {
-            std.sys.Stdio.eprintln("CORRUPT ${e.hash} ${e.path}")
-            bad += 1
-            continue
-        }
-        let parent = parent_of(e.path)
-        if !parent.is_empty() {
-            std.sys.Fs.make_dir_all(join_path(opts.output, parent))?
-        }
-        std.sys.Fs.write(join_path(opts.output, e.path), data)?
-        restored += 1
+        std.sys.Stdio.eprintln("CORRUPT ${entry.hash} ${entry.path}")
+        corrupt_count += 1
     }
-    std.sys.Stdio.write_out("Restored $restored files to ${opts.output}, $bad corrupt.\n")?
-    if bad > 0 {
+    std.sys.Stdio.write_out("Restored $restored_count files to ${options.output_dir}, $corrupt_count corrupt.\n")?
+    if corrupt_count > 0 {
         return 1
     }
     0
 }
 
-pub fn verify(opts: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    if !open_store(opts.to, false)? {
-        std.sys.Stdio.eprintln("error: ${opts.to} is not a hash-v5 destination")
+pub fn verify(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if !is_safe_instance_name(options.set_name) || !is_safe_instance_name(options.when) {
+        std.sys.Stdio.eprintln("error: unsafe set name or instance stamp")
+        return 2
+    }
+    if !require_store(options.destination, false)? {
         return 1
     }
-    let entries = read_index(opts.to, opts.setname, opts.when)?
-    let ok: u64 = 0
-    let bad: u64 = 0
-    for i in 0..entries.len() {
-        let e = entries[i]
-        if e.kind != "F" {
+    let entries = read_index(options.destination, options.set_name, options.when)?
+    let ok_count: u64 = 0
+    let bad_count: u64 = 0
+    for entry in entries {
+        if entry.kind != "F" {
             continue
         }
-        if !(std.sys.Fs.exists(blob_path(opts.to, e.hash, e.size)) ?? false) {
-            std.sys.Stdio.eprintln("MISSING ${e.hash} ${e.variant} ${e.size} ${e.path}")
-            bad += 1
+        let checked_blob = check_blob(options.destination, entry)?
+        if checked_blob is .Good(bytes) {
+            ok_count += 1
             continue
         }
-        let maybe = read_blob(opts.to, e.hash, e.size)?
-        let data = maybe ?? []
-        if maybe.is_none() || data.len() != e.size || sha256_hex(data) != e.hash {
-            std.sys.Stdio.eprintln("CORRUPT ${e.hash} ${e.variant} ${e.size} ${e.path}")
-            bad += 1
+        if checked_blob is .Missing {
+            std.sys.Stdio.eprintln("MISSING ${entry.hash} ${entry.variant} ${entry.size} ${entry.path}")
+            bad_count += 1
             continue
         }
-        ok += 1
+        std.sys.Stdio.eprintln("CORRUPT ${entry.hash} ${entry.variant} ${entry.size} ${entry.path}")
+        bad_count += 1
     }
-    std.sys.Stdio.write_out("Verified $ok files, $bad bad.\n")?
-    if bad > 0 {
+    std.sys.Stdio.write_out("Verified $ok_count files, $bad_count bad.\n")?
+    if bad_count > 0 {
         return 1
     }
     0
+}
+
+test "parent path" {
+    assert parent_path("a/b/c.txt") == "a/b"
+    assert parent_path("c.txt") == ""
+    assert parent_path("") == ""
 }

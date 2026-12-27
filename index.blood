@@ -15,46 +15,130 @@ pub struct Entry {
     pub path: str
 }
 
-pub fn format_entry(e: Entry) -> str {
-    let quoted = std.json.encode(e.path)
-    "${e.kind} ::${e.mode} ${e.ctime} ${e.mtime} - ${e.size} ${e.hash} ${e.variant} $quoted"
+pub fn format_entry(entry: Entry) -> str {
+    let quoted_path = std.json.encode(entry.path)
+    "${entry.kind} ::${entry.mode} ${entry.ctime} ${entry.mtime} - ${entry.size} ${entry.hash} ${entry.variant} $quoted_path"
 }
 
+pub fn append_entry(mut index_text: str, entry: Entry) {
+    index_text.push(format_entry(entry))
+    index_text.push("\n")
+}
+
+// Strict on purpose: a malformed entry line returns .None so the caller
+// can fail loudly, instead of inventing size 0 / variant 0 / empty path
+// and letting restore or verify report success on a corrupt index.
 pub fn parse_entry(line: str) -> Option<Entry> {
-    let step1 = split_first(line)
-    if step1.0 != "F" && step1.0 != "D" {
+    let (kind, rest) = split_first(line)
+    if kind != "F" && kind != "D" {
         return .None
     }
-    let step2 = split_first(step1.1)
-    let step3 = split_first(step2.1)
-    let step4 = split_first(step3.1)
-    let step5 = split_first(step4.1)
-    let step6 = split_first(step5.1)
-    let step7 = split_first(step6.1)
-    let step8 = split_first(step7.1)
-    let path = std.json.decode<str>(step8.1) ?? ""
-    if path.is_empty() && step8.1 != "\"\"" {
+    let (owner_mode, rest) = split_first(rest)
+    let (ctime, rest) = split_first(rest)
+    let (mtime, rest) = split_first(rest)
+    let (dash, rest) = split_first(rest)
+    let (size_text, rest) = split_first(rest)
+    let (hash, rest) = split_first(rest)
+    let (variant_text, quoted_path) = split_first(rest)
+    if dash != "-" {
         return .None
     }
-    .Some(Entry {
-        kind: step1.0,
-        mode: mode_part(step2.0),
-        ctime: step3.0,
-        mtime: step4.0,
-        size: std.num.parse_u64(step6.0) ?? 0,
-        hash: step7.0,
-        variant: std.num.parse_u64(step8.0) ?? 0,
-        path: path,
-    })
+    if !is_iso_timestamp(ctime) || !is_iso_timestamp(mtime) {
+        return .None
+    }
+    let mode = mode_part(owner_mode)
+    if !is_octal_mode(mode) {
+        return .None
+    }
+    let .Some(size) = parse_count(size_text) else { return .None }
+    let .Some(variant) = parse_count(variant_text) else { return .None }
+    let decoded_path = try std.json.decode<str>(quoted_path)
+    if decoded_path is .Ok(path) {
+        if kind == "F" && !is_sha256_hex(hash) {
+            return .None
+        }
+        if kind == "D" && (hash != "-" || size != 0 || variant != 0) {
+            return .None
+        }
+        if !is_safe_relative_path(path, kind == "D") {
+            return .None
+        }
+        return .Some(Entry {
+            kind: kind,
+            mode: mode,
+            ctime: ctime,
+            mtime: mtime,
+            size: size,
+            hash: hash,
+            variant: variant,
+            path: path,
+        })
+    }
+    .None
 }
 
-pub fn mode_part(token: str) -> str {
-    let parts = token.split(":")
-    parts[parts.len() - 1].clone()
+pub fn parse_count(text: str) -> Option<u64> {
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    parsed
+}
+
+pub fn is_iso_timestamp(text: str) -> bool {
+    text.len() == 24 && text.contains("T") && text.ends_with("Z")
+}
+
+pub fn is_octal_mode(mode: str) -> bool {
+    if mode.is_empty() {
+        return false
+    }
+    for character_index in 0..mode.len() {
+        let character = mode[character_index..character_index + 1]
+        if !"01234567".contains(character) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_sha256_hex(hash: str) -> bool {
+    if hash.len() != 64 {
+        return false
+    }
+    for character_index in 0..hash.len() {
+        let character = hash[character_index..character_index + 1]
+        if !"0123456789abcdef".contains(character) {
+            return false
+        }
+    }
+    true
+}
+
+// Entry paths are joined onto the restore output directory, so an index
+// must never be able to point outside it: no absolute paths, no empty,
+// "." or ".." components. The root directory entry has an empty path.
+pub fn is_safe_relative_path(path: str, allow_empty: bool) -> bool {
+    if path.is_empty() {
+        return allow_empty
+    }
+    if path.starts_with("/") {
+        return false
+    }
+    for component in path.split("/") {
+        if component.is_empty() || component == "." || component == ".." {
+            return false
+        }
+    }
+    true
+}
+
+// The mode is the last field of the "uid:gid:mode" token. Blood writes
+// "::mode" because uid/gid are not recorded yet (see README gaps).
+pub fn mode_part(owner_mode_token: str) -> str {
+    let fields = owner_mode_token.split(":")
+    fields[fields.len() - 1].clone()
 }
 
 test "entry roundtrip" {
-    let e = Entry {
+    let original_entry = Entry {
         kind: "F",
         mode: "100644",
         ctime: "2026-12-27T10:00:00.000Z",
@@ -64,19 +148,37 @@ test "entry roundtrip" {
         variant: 0,
         path: "a b/c.txt",
     }
-    let line = format_entry(e)
+    let line = format_entry(original_entry)
     assert line == "F ::100644 2026-12-27T10:00:00.000Z 2026-12-27T10:00:00.000Z - 5 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad 0 \"a b/c.txt\""
-    let back = parse_entry(line)
-    assert back.is_some()
-    let got = back ?? e
-    assert got.path == "a b/c.txt"
-    assert got.size == 5
-    assert got.mode == "100644"
+    let .Some(parsed_entry) = parse_entry(line) else { assert false }
+    assert parsed_entry.kind == original_entry.kind
+    assert parsed_entry.mode == original_entry.mode
+    assert parsed_entry.ctime == original_entry.ctime
+    assert parsed_entry.mtime == original_entry.mtime
+    assert parsed_entry.size == original_entry.size
+    assert parsed_entry.hash == original_entry.hash
+    assert parsed_entry.variant == original_entry.variant
+    assert parsed_entry.path == original_entry.path
 }
 
 test "parse node-style line with uid gid" {
-    let line = "F 501:20:100644 2026-12-27T10:00:00.000Z 2026-12-27T10:00:00.000Z - 5 abc 0 \"x.txt\""
-    let got = parse_entry(line) ?? Entry { kind: "?", mode: "", ctime: "", mtime: "", size: 0, hash: "", variant: 0, path: "" }
-    assert got.mode == "100644"
-    assert got.hash == "abc"
+    let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let line = "F 501:20:100644 2026-12-27T10:00:00.000Z 2026-12-27T10:00:00.000Z - 5 $hash 0 \"x.txt\""
+    let .Some(parsed_entry) = parse_entry(line) else { assert false }
+    assert parsed_entry.kind == "F"
+    assert parsed_entry.mode == "100644"
+    assert parsed_entry.size == 5
+    assert parsed_entry.hash == hash
+    assert parsed_entry.variant == 0
+    assert parsed_entry.path == "x.txt"
+}
+
+test "malformed entry lines are rejected" {
+    let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert parse_entry("F ::100644 2026-12-27T10:00:00.000Z 2026-12-27T10:00:00.000Z - five $hash 0 \"x.txt\"").is_none()
+    assert parse_entry("F ::100644 2026-12-27T10:00:00.000Z 2026-12-27T10:00:00.000Z - 5 abc 0 \"x.txt\"").is_none()
+    assert parse_entry("F ::100644 2026-12-27T10:00:00.000Z 2026-12-27T10:00:00.000Z ? 5 $hash 0 \"x.txt\"").is_none()
+    assert parse_entry("F ::100644 2026-12-27T10:00:00.000Z 2026-12-27T10:00:00.000Z - 5 $hash 0 \"../x.txt\"").is_none()
+    assert parse_entry("F ::100644 2026-12-27T10:00:00.000Z 2026-12-27T10:00:00.000Z - 5 $hash 0 \"\"").is_none()
+    assert parse_entry("D ::40755 2026-12-27T10:00:00.000Z 2026-12-27T10:00:00.000Z - 9 - 0 \"dir\"").is_none()
 }

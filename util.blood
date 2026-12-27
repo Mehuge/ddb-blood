@@ -1,94 +1,99 @@
 namespace ddb_blood
 
-pub fn join_path(a: str, b: str) -> str {
-    if a.is_empty() { return b.clone() }
-    if b.is_empty() { return a.clone() }
-    if a.ends_with("/") { return "$a$b" }
-    "$a/$b"
+pub fn join_path(parent: str, child: str) -> str {
+    if parent.is_empty() { return child.clone() }
+    if child.is_empty() { return parent.clone() }
+    if parent.ends_with("/") { return "$parent$child" }
+    "$parent/$child"
 }
 
-pub fn hex_pair(b: u8) -> str {
-    let digits = "0123456789abcdef"
-    let hi = (b / 16).to_u64()
-    let lo = (b % 16).to_u64()
-    "${digits[hi..hi + 1]}${digits[lo..lo + 1]}"
+pub fn hex_pair(byte: u8) -> str {
+    let hex_digits = "0123456789abcdef"
+    let high_nibble = (byte / 16).to_u64()
+    let low_nibble = (byte % 16).to_u64()
+    "${hex_digits[high_nibble..high_nibble + 1]}${hex_digits[low_nibble..low_nibble + 1]}"
 }
 
-pub fn sha256_hex(data: [u8]) -> str {
-    let digest = std.crypto.sha256(data)
-    let out = ""
-    for i in 0..32 {
-        out.push(hex_pair(digest[i]))
+pub fn sha256_hex(bytes: [u8]) -> str {
+    let digest = std.crypto.sha256(bytes)
+    let hex_text = ""
+    for byte_index in 0..digest.len() {
+        hex_text.push(hex_pair(digest[byte_index]))
     }
-    out
+    hex_text
 }
 
-pub fn octal(n: u64) -> str {
-    if n == 0 { return "0" }
-    let digits = "01234567"
-    let out = ""
-    let v = n
-    while v > 0 {
-        let d = v % 8
-        out = "${digits[d..d + 1]}$out"
-        v = v / 8
+pub fn octal(value: u64) -> str {
+    if value == 0 { return "0" }
+    let octal_digits = "01234567"
+    let octal_text = ""
+    let remaining = value
+    while remaining > 0 {
+        let digit = remaining % 8
+        octal_text = "${octal_digits[digit..digit + 1]}$octal_text"
+        remaining = remaining / 8
     }
-    out
+    octal_text
 }
 
 // Node's Date.toISOString(): always milliseconds, e.g. 2026-12-27T10:10:34.123Z
-pub fn iso_millis(t: std.time.Timestamp) -> str {
-    let s = std.time.format_rfc3339(t)
-    let dot = s.find(".") ?? 0
-    if dot == 0 {
-        return "${s[0..s.len() - 1]}.000Z"
+pub fn iso_millis(timestamp: std.time.Timestamp) -> str {
+    let formatted = std.time.format_rfc3339(timestamp)
+    let dot_position = formatted.find(".") ?? formatted.len()
+    if dot_position == formatted.len() {
+        return "${formatted[0..formatted.len() - 1]}.000Z"
     }
-    let frac = s[dot + 1..s.len() - 1]
-    let padded = "${frac}000"
-    "${s[0..dot]}.${padded[0..3]}Z"
+    let fraction = formatted[dot_position + 1..formatted.len() - 1]
+    let padded_fraction = "${fraction}000"
+    "${formatted[0..dot_position]}.${padded_fraction[0..3]}Z"
 }
 
 // BackupLog.parseWhen(): ISO with - : . removed, e.g. 20261227T101034123Z
-pub fn instance_stamp(t: std.time.Timestamp) -> str {
-    let iso = iso_millis(t)
-    let out = ""
-    for i in 0..iso.len() {
-        let c = iso[i..i + 1]
-        if c != "-" && c != ":" && c != "." {
-            out.push(c)
+pub fn instance_stamp(timestamp: std.time.Timestamp) -> str {
+    let iso_text = iso_millis(timestamp)
+    let stamp = ""
+    for character_index in 0..iso_text.len() {
+        let character = iso_text[character_index..character_index + 1]
+        if character != "-" && character != ":" && character != "." {
+            stamp.push(character)
         }
     }
-    out
+    stamp
 }
 
-pub fn split_first(s: str) -> (str, str) {
-    let at = s.find(" ") ?? 0
-    if at == 0 {
-        return (s.clone(), "")
+// Split "word rest..." into ("word", "rest..."). With no space the whole
+// text is the word and the rest is empty; a leading space gives an empty
+// word, which callers parsing fixed fields will reject.
+pub fn split_first(text: str) -> (str, str) {
+    let space_position = text.find(" ") ?? text.len()
+    if space_position == text.len() {
+        return (text.clone(), "")
     }
-    (s[0..at].clone(), s[at + 1..s.len()].clone())
+    (text[0..space_position].clone(), text[space_position + 1..text.len()].clone())
 }
 
 // Phase-1 exclude subset of Node filter.js: exact path, dir prefix,
-// *.ext suffix, and a single * as prefix/suffix wildcard.
-pub fn excluded(rel: str, patterns: Vec<str>) -> bool {
-    for i in 0..patterns.len() {
-        if matches_pattern(rel, patterns[i]) {
+// *.ext suffix, and a single * as prefix/suffix wildcard. A second *
+// in the pattern is treated as a literal character in the suffix.
+pub fn excluded(relative_path: str, patterns: Vec<str>) -> bool {
+    for pattern in patterns {
+        if matches_pattern(relative_path, pattern) {
             return true
         }
     }
     false
 }
 
-pub fn matches_pattern(rel: str, pattern: str) -> bool {
-    if rel == pattern { return true }
-    if rel.starts_with("$pattern/") { return true }
-    let star = pattern.find("*") ?? 0
-    if star == 0 && !pattern.starts_with("*") { return false }
-    let prefix = pattern[0..star]
-    let suffix = pattern[star + 1..pattern.len()]
-    if !prefix.is_empty() && !rel.starts_with(prefix) { return false }
-    if !suffix.is_empty() && !rel.ends_with(suffix) { return false }
+pub fn matches_pattern(relative_path: str, pattern: str) -> bool {
+    if relative_path == pattern { return true }
+    if relative_path.starts_with("$pattern/") { return true }
+    let star_position = pattern.find("*") ?? pattern.len()
+    if star_position == pattern.len() { return false }
+    let prefix = pattern[0..star_position]
+    let suffix = pattern[star_position + 1..pattern.len()]
+    if relative_path.len() < prefix.len() + suffix.len() { return false }
+    if !prefix.is_empty() && !relative_path.starts_with(prefix) { return false }
+    if !suffix.is_empty() && !relative_path.ends_with(suffix) { return false }
     true
 }
 
@@ -110,4 +115,18 @@ test "exclude patterns" {
     assert excluded("node_modules/x.js", ["node_modules"])
     assert excluded("a/b.log", ["*.log"])
     assert !excluded("a/b.txt", ["*.log"])
+    assert !excluded("abc", ["ab*bc"])
+    assert excluded("abxbc", ["ab*bc"])
+}
+
+test "split first" {
+    let (word, rest) = split_first("kind rest of line")
+    assert word == "kind"
+    assert rest == "rest of line"
+    let (only_word, empty_rest) = split_first("kind")
+    assert only_word == "kind"
+    assert empty_rest == ""
+    let (empty_word, after_space) = split_first(" kind")
+    assert empty_word == ""
+    assert after_space == "kind"
 }
