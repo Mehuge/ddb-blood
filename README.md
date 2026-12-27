@@ -26,7 +26,17 @@ blood run -- restore --to /tmp/ddb-dest --output /tmp/ddb-out
 
 Options: `--set-name NAME` (default `default`), `--when current|STAMP`
 (restore/verify), `--exclude PATTERN` (repeatable; exact path, directory
-prefix, `*.ext`, single-`*` wildcard — a subset of Node's filter).
+prefix, `*.ext`, single-`*` wildcard — a subset of Node's filter). A bare
+name with no slash or star, e.g. `--exclude .git`, matches that name at
+any depth, so every repo's `.git` under the source is pruned.
+
+Backup prints a start line and a progress line about once a second
+(files/folders/bytes/stored/skipped) to stderr, and writes
+`backups/<set>.running` from the start, refreshing it as it goes — an
+interrupted backup leaves that file (no `STATUS` line) showing how far
+it got. Ctrl-C is safe: blobs already stored are deduped on the rerun,
+and a corrupt leftover blob is detected and rewritten. A destination
+inside the source is skipped rather than backed up into itself.
 
 ## hash-v5 format, as verified from the Node source (@ 8e0d770)
 

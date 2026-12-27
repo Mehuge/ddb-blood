@@ -18,18 +18,51 @@ pub fn stats_json(stats: Stats, elapsed_ms: u64) -> str {
     "{\"skipped\":${stats.skipped},\"folders\":${stats.folders},\"files\":${stats.files},\"bytes\":${stats.bytes},\"backedUp\":{\"files\":${stats.stored_files},\"bytes\":${stats.stored_bytes}},\"took\":$elapsed_ms}"
 }
 
+// State for one backup run: where blobs and the index go, and when
+// progress was last reported / the running index last flushed, so a
+// long walk over a big tree is visibly alive instead of silent.
+pub struct BackupRun {
+    pub destination: str
+    pub set_name: str
+    pub started_at: u64
+    pub last_progress_report_at: u64
+    pub last_index_flush_at: u64
+}
+
 pub fn backup(source_dir: str, destination: str, set_name: str, excludes: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     if !is_safe_instance_name(set_name) {
         std.sys.Stdio.eprintln("error: unsafe set name $set_name")
+        return 2
+    }
+    if normalized_path(source_dir) == normalized_path(destination) {
+        std.sys.Stdio.eprintln("error: destination $destination is the source directory itself")
         return 2
     }
     if !require_store(destination, true)? {
         return 1
     }
     let started_at = std.sys.Clock.now()
+    let run = BackupRun {
+        destination: destination.clone(),
+        set_name: set_name.clone(),
+        started_at: started_at,
+        last_progress_report_at: started_at,
+        // Zero, so the first progress report also flushes the running
+        // index: evidence within a second, then at most every 5s.
+        last_index_flush_at: 0,
+    }
+    std.sys.Stdio.eprintln("Backing up $source_dir to $destination (set $set_name)...")
+    if path_is_same_or_inside(destination, source_dir) {
+        std.sys.Stdio.eprintln("note: destination is inside the source; it will be skipped, not backed up into itself")
+    }
     let index_text = "V2 type mode ctime mtime - size hash variant path\nSOURCE $source_dir\n"
+    // The running index exists from the start and is refreshed as the
+    // walk goes, so an interrupted backup leaves evidence of how far
+    // it got instead of an empty backups/ folder. It has no STATUS
+    // line until the backup actually completes.
+    std.sys.write_text(index_path(destination, set_name, "running"), index_text)?
     let stats = new_stats()
-    walk(source_dir, "", destination, excludes, mut stats, mut index_text)?
+    walk(source_dir, "", mut run, excludes, mut stats, mut index_text)?
     let nanoseconds_per_millisecond: u64 = 1000000
     let elapsed_ms = (std.sys.Clock.now() - started_at) / nanoseconds_per_millisecond
     index_text.push("V2 STATUS OK ${stats_json(stats, elapsed_ms)}\n")
@@ -41,7 +74,26 @@ pub fn backup(source_dir: str, destination: str, set_name: str, excludes: Vec<st
     0
 }
 
-pub fn walk(directory: str, relative_path: str, destination: str, excludes: Vec<str>, mut stats: Stats, mut index_text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+// At most one progress line a second, and the running index flushed
+// to disk at most every five seconds: visible state without spamming
+// the terminal or rewriting a growing index for every file.
+pub fn report_progress_if_due(mut run: BackupRun, stats: Stats, index_text: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let nanoseconds_per_second: u64 = 1000000000
+    let now = std.sys.Clock.now()
+    if now - run.last_progress_report_at < nanoseconds_per_second {
+        return
+    }
+    run.last_progress_report_at = now
+    let elapsed_seconds = (now - run.started_at) / nanoseconds_per_second
+    std.sys.Stdio.eprintln("  ${stats.files} files, ${stats.folders} folders, ${stats.bytes} bytes, stored ${stats.stored_files} new blobs, skipped ${stats.skipped} (${elapsed_seconds}s)")
+    if now - run.last_index_flush_at < 5 * nanoseconds_per_second {
+        return
+    }
+    run.last_index_flush_at = now
+    std.sys.write_text(index_path(run.destination, run.set_name, "running"), index_text)?
+}
+
+pub fn walk(directory: str, relative_path: str, mut run: BackupRun, excludes: Vec<str>, mut stats: Stats, mut index_text: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let directory_stat = std.sys.Fs.stat(directory)?
     stats.folders += 1
     append_entry(mut index_text, Entry {
@@ -57,29 +109,35 @@ pub fn walk(directory: str, relative_path: str, destination: str, excludes: Vec<
     let directory_entries = std.sys.Fs.list(directory)?
     directory_entries.sort_by { left, right => std.text.cmp(left.name, right.name) }
     for directory_entry in directory_entries {
+        report_progress_if_due(mut run, stats, index_text)?
         let child_relative_path = join_path(relative_path, directory_entry.name)
         if excluded(child_relative_path, excludes) {
             stats.skipped += 1
             continue
         }
         let child_path = join_path(directory, directory_entry.name)
+        if normalized_path(child_path) == normalized_path(run.destination) {
+            std.sys.Stdio.eprintln("skipping destination inside source: $child_path")
+            stats.skipped += 1
+            continue
+        }
         if directory_entry.kind == .Dir {
-            walk(child_path, child_relative_path, destination, excludes, mut stats, mut index_text)?
+            walk(child_path, child_relative_path, mut run, excludes, mut stats, mut index_text)?
             continue
         }
         if directory_entry.kind == .File {
-            backup_file(child_path, child_relative_path, destination, mut stats, mut index_text)?
+            backup_file(child_path, child_relative_path, mut run, mut stats, mut index_text)?
             continue
         }
         stats.skipped += 1
     }
 }
 
-pub fn backup_file(file_path: str, relative_path: str, destination: str, mut stats: Stats, mut index_text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn backup_file(file_path: str, relative_path: str, mut run: BackupRun, mut stats: Stats, mut index_text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let file_stat = std.sys.Fs.stat(file_path)?
     let file_bytes = std.sys.Fs.read(file_path)?
     let content_hash = sha256_hex(file_bytes)
-    let newly_stored = put_blob(destination, file_bytes, content_hash)?
+    let newly_stored = put_blob(run.destination, file_bytes, content_hash)?
     stats.files += 1
     stats.bytes += file_bytes.len()
     if newly_stored {
