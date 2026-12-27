@@ -19,9 +19,9 @@ cd ddb-blood
 blood test
 blood check
 blood lint
-blood run -- backup  --from ~/Documents --to /tmp/ddb-dest --exclude '*.log'
-blood run -- verify  --to /tmp/ddb-dest
-blood run -- restore --to /tmp/ddb-dest --output /tmp/ddb-out
+blood run -- backup  /tmp/ddb-dest --source ~/Documents --exclude '*.log'
+blood run -- verify  /tmp/ddb-dest
+blood run -- restore /tmp/ddb-dest --output /tmp/ddb-out
 ```
 
 Options: `--set-name NAME` (default `default`), `--when current|STAMP`

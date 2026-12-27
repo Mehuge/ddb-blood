@@ -3,9 +3,9 @@ namespace ddb_blood
 pub fn usage() -> str {
     """
 ddb (Blood rewrite, phase 1: local hash-v5 only)
-  ddb backup  --from SRC --to DEST [--set-name NAME] [--exclude PATTERN] [--include PATTERN]... [--deep-scan] [--verbose] [--terse]
-  ddb restore --to DEST --output DIR [--set-name NAME] [--when current|STAMP]
-  ddb verify  --to DEST [--set-name NAME] [--when current|STAMP]
+  ddb backup  DEST --source SRC [--set-name NAME] [--exclude PATTERN] [--include PATTERN]... [--deep-scan] [--verbose] [--terse]
+  ddb restore DEST --output DIR [--set-name NAME] [--when current|STAMP]
+  ddb verify  DEST [--set-name NAME] [--when current|STAMP]
 """
 }
 
@@ -66,7 +66,9 @@ pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
                 return .None
             }
             match argument {
+                "--source" => options.source_dir = flag_value.clone(),
                 "--from" => options.source_dir = flag_value.clone(),
+                "--dest" => options.destination = flag_value.clone(),
                 "--to" => options.destination = flag_value.clone(),
                 "--output" => options.output_dir = flag_value.clone(),
                 "--set-name" => options.set_name = flag_value.clone(),
@@ -78,11 +80,22 @@ pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
             argument_index += 2
             continue
         }
-        if !options.command.is_empty() {
-            return .None
+        if options.command.is_empty() {
+            options.command = argument.clone()
+            argument_index += 1
+            continue
         }
-        options.command = argument.clone()
-        argument_index += 1
+        if options.destination.is_empty() {
+            options.destination = argument.clone()
+            argument_index += 1
+            continue
+        }
+        if options.command == "backup" && options.source_dir.is_empty() {
+            options.source_dir = argument.clone()
+            argument_index += 1
+            continue
+        }
+        return .None
     }
     .Some(options)
 }
@@ -94,7 +107,7 @@ pub fn run(arguments: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys
     }
     if options.command == "backup" {
         if options.source_dir.is_empty() || options.destination.is_empty() {
-            std.sys.Stdio.eprintln("error: backup needs --from SRC --to DEST")
+            std.sys.Stdio.eprintln("error: backup needs DEST --source SRC")
             return 2
         }
         return backup(options.source_dir, options.destination, options.set_name, move options.filter_rules, BackupFlags {
@@ -105,14 +118,14 @@ pub fn run(arguments: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys
     }
     if options.command == "restore" {
         if options.destination.is_empty() || options.output_dir.is_empty() {
-            std.sys.Stdio.eprintln("error: restore needs --to DEST --output DIR")
+            std.sys.Stdio.eprintln("error: restore needs DEST --output DIR")
             return 2
         }
         return restore(options)?
     }
     if options.command == "verify" {
         if options.destination.is_empty() {
-            std.sys.Stdio.eprintln("error: verify needs --to DEST")
+            std.sys.Stdio.eprintln("error: verify needs DEST")
             return 2
         }
         return verify(options)?
@@ -128,7 +141,7 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
 }
 
 test "parse args" {
-    let .Some(options) = parse_args(["backup", "--from", "/src", "--to", "/dest", "--exclude", "*.log", "--include", "keep.log", "--deep-scan", "--verbose", "--terse"]) else { assert false }
+    let .Some(options) = parse_args(["backup", "/dest", "--source", "/src", "--exclude", "*.log", "--include", "keep.log", "--deep-scan", "--verbose", "--terse"]) else { assert false }
     assert options.command == "backup"
     assert options.source_dir == "/src"
     assert options.destination == "/dest"
@@ -149,5 +162,17 @@ test "parse args rejects nonsense" {
     assert parse_args(["backup", "--from"]).is_none()
     assert parse_args(["backup", "--from", "--to", "/dest"]).is_none()
     assert parse_args(["backup", "--frobnicate", "x"]).is_none()
-    assert parse_args(["backup", "extra"]).is_none()
+    assert parse_args(["verify", "/dest", "extra"]).is_none()
+    assert parse_args(["backup", "/dest", "/src", "extra"]).is_none()
+}
+
+test "parse args positional and aliases" {
+    let .Some(positional) = parse_args(["backup", "/dest", "/src"]) else { assert false }
+    assert positional.destination == "/dest"
+    assert positional.source_dir == "/src"
+    let .Some(aliased) = parse_args(["verify", "--to", "/dest"]) else { assert false }
+    assert aliased.destination == "/dest"
+    let .Some(legacy) = parse_args(["backup", "--from", "/src", "--dest", "/dest"]) else { assert false }
+    assert legacy.source_dir == "/src"
+    assert legacy.destination == "/dest"
 }
