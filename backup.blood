@@ -22,16 +22,34 @@ pub fn stats_json(stats: Stats, elapsed_ms: u64) -> str {
 // progress was last reported / the running index last flushed, so a
 // long walk over a big tree is visibly alive instead of silent.
 pub struct BackupRun {
+    pub source_dir: str
     pub destination: str
     pub set_name: str
     pub filter_rules: Vec<FilterRule>
     pub deep_scan: bool
+    pub verbose: bool
+    pub terse: bool
+    // The previous backup of this set, for the a/u/- verbose
+    // indicator. Reporting only: every file is still hashed and its
+    // blob verified, so a corrupt or missing blob self-heals even
+    // when the file itself is unchanged.
+    pub has_previous_backup: bool
+    pub previous_backup_time: str
+    pub previous_entries: Map<str, Entry>
     pub started_at: u64
     pub last_progress_report_at: u64
     pub last_index_flush_at: u64
 }
 
-pub fn backup(source_dir: str, destination: str, set_name: str, move filter_rules: Vec<FilterRule>, deep_scan: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+// Grouped so the three flags cannot be transposed at the call site.
+@derive(Copy)
+pub struct BackupFlags {
+    pub deep_scan: bool
+    pub verbose: bool
+    pub terse: bool
+}
+
+pub fn backup(source_dir: str, destination: str, set_name: str, move filter_rules: Vec<FilterRule>, flags: BackupFlags) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     if !is_safe_instance_name(set_name) {
         std.sys.Stdio.eprintln("error: unsafe set name $set_name")
         return 2
@@ -44,18 +62,37 @@ pub fn backup(source_dir: str, destination: str, set_name: str, move filter_rule
         return 1
     }
     let started_at = std.sys.Clock.now()
+    // Only verbose/terse need the previous index; a plain backup
+    // does not pay to read and parse it.
+    let has_previous_backup = false
+    let previous_backup_time = ""
+    let previous_entries: Map<str, Entry> = Map.new()
+    if flags.verbose || flags.terse {
+        let (loaded_has_previous, loaded_previous_time, loaded_previous_entries) = load_previous_backup(destination, set_name, source_dir)?
+        has_previous_backup = loaded_has_previous
+        previous_backup_time = loaded_previous_time
+        previous_entries = loaded_previous_entries
+    }
     let run = BackupRun {
+        source_dir: source_dir.clone(),
         destination: destination.clone(),
         set_name: set_name.clone(),
         filter_rules: filter_rules,
-        deep_scan: deep_scan,
+        deep_scan: flags.deep_scan,
+        verbose: flags.verbose,
+        terse: flags.terse,
+        has_previous_backup: has_previous_backup,
+        previous_backup_time: previous_backup_time,
+        previous_entries: previous_entries,
         started_at: started_at,
         last_progress_report_at: started_at,
         // Zero, so the first progress report also flushes the running
         // index: evidence within a second, then at most every 5s.
         last_index_flush_at: 0,
     }
-    std.sys.Stdio.eprintln("Backing up $source_dir to $destination (set $set_name)...")
+    if !flags.terse {
+        std.sys.Stdio.eprintln("Backing up $source_dir to $destination (set $set_name)...")
+    }
     if path_is_same_or_inside(destination, source_dir) {
         std.sys.Stdio.eprintln("note: destination is inside the source; it will be skipped, not backed up into itself")
     }
@@ -88,8 +125,13 @@ pub fn report_progress_if_due(mut run: BackupRun, stats: Stats, index_text: str)
         return
     }
     run.last_progress_report_at = now
-    let elapsed_seconds = (now - run.started_at) / nanoseconds_per_second
-    std.sys.Stdio.eprintln("  ${stats.files} files, ${stats.folders} folders, ${stats.bytes} bytes, stored ${stats.stored_files} new blobs, skipped ${stats.skipped} (${elapsed_seconds}s)")
+    // Verbose already prints every entry and terse means minimal
+    // output, so neither gets the periodic progress line. The
+    // running index below is still flushed either way.
+    if !run.verbose && !run.terse {
+        let elapsed_seconds = (now - run.started_at) / nanoseconds_per_second
+        std.sys.Stdio.eprintln("  ${stats.files} files, ${stats.folders} folders, ${stats.bytes} bytes, stored ${stats.stored_files} new blobs, skipped ${stats.skipped} (${elapsed_seconds}s)")
+    }
     if now - run.last_index_flush_at < 5 * nanoseconds_per_second {
         return
     }
@@ -100,16 +142,21 @@ pub fn report_progress_if_due(mut run: BackupRun, stats: Stats, index_text: str)
 pub fn walk(directory: str, relative_path: str, mut run: BackupRun, mut stats: Stats, mut index_text: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let directory_stat = std.sys.Fs.stat(directory)?
     stats.folders += 1
+    let directory_mtime = iso_millis(directory_stat.modified)
     append_entry(mut index_text, Entry {
         kind: "D",
         mode: octal(directory_stat.mode.to_u64()),
         ctime: iso_millis(directory_stat.changed),
-        mtime: iso_millis(directory_stat.modified),
+        mtime: directory_mtime.clone(),
         size: 0,
         hash: "-",
         variant: 0,
         path: relative_path.clone(),
     })
+    if run.verbose {
+        let modified_indicator = directory_modified_indicator(run.has_previous_backup, run.previous_entries.lookup("D:$relative_path"), directory_mtime, run.previous_backup_time)
+        std.sys.Stdio.write_out("$modified_indicator- ${join_path(run.source_dir, relative_path)}\n")?
+    }
     let directory_entries = std.sys.Fs.list(directory)?
     directory_entries.sort_by { left, right => std.text.cmp(left.name, right.name) }
     for directory_entry in directory_entries {
@@ -144,7 +191,7 @@ pub fn walk(directory: str, relative_path: str, mut run: BackupRun, mut stats: S
     }
 }
 
-pub fn backup_file(file_path: str, relative_path: str, mut run: BackupRun, mut stats: Stats, mut index_text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn backup_file(file_path: str, relative_path: str, mut run: BackupRun, mut stats: Stats, mut index_text: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let file_stat = std.sys.Fs.stat(file_path)?
     let file_bytes = std.sys.Fs.read(file_path)?
     let content_hash = sha256_hex(file_bytes)
@@ -155,16 +202,34 @@ pub fn backup_file(file_path: str, relative_path: str, mut run: BackupRun, mut s
         stats.stored_files += 1
         stats.stored_bytes += file_bytes.len()
     }
+    let file_ctime = iso_millis(file_stat.changed)
+    let file_mtime = iso_millis(file_stat.modified)
     append_entry(mut index_text, Entry {
         kind: "F",
         mode: octal(file_stat.mode.to_u64()),
-        ctime: iso_millis(file_stat.changed),
-        mtime: iso_millis(file_stat.modified),
+        ctime: file_ctime.clone(),
+        mtime: file_mtime.clone(),
         size: file_bytes.len(),
         hash: content_hash,
         variant: 0,
         path: relative_path.clone(),
     })
+    // Node's two-character indicator, then the full path, on stdout:
+    // a added, u updated, - unchanged; + blob newly stored,
+    // = blob already present, - unchanged so nothing stored.
+    // Excluded and skipped entries are not listed at all.
+    if run.verbose || run.terse {
+        let modified_indicator = file_modified_indicator(run.previous_entries.lookup("F:$relative_path"), file_bytes.len(), file_ctime, file_mtime, run.previous_backup_time)
+        let stored_indicator = stored_indicator(modified_indicator, newly_stored)
+        if run.verbose {
+            std.sys.Stdio.write_out("$modified_indicator$stored_indicator ${join_path(run.source_dir, relative_path)}\n")?
+        }
+        // Node's --terse: only files whose blob was newly stored, and
+        // only when not already listing everything under --verbose.
+        if !run.verbose && run.terse && newly_stored {
+            std.sys.Stdio.write_out("$modified_indicator$stored_indicator ${join_path(run.source_dir, relative_path)}\n")?
+        }
+    }
 }
 
 // Node's --deep-scan _scanDir: look inside an excluded folder for
@@ -191,4 +256,129 @@ pub fn scan_excluded_directory(directory: str, relative_path: str, mut run: Back
         }
         walk(child_path, child_relative_path, mut run, mut stats, mut index_text)?
     }
+}
+
+// The previous backup is the newest timestamped index for this set,
+// as in Node's getLastBackup (current/running are not candidates).
+// Its entries are only comparable when it backed up the same source
+// directory; a different source means every file counts as added,
+// exactly as Node's full-path keys would miss. A malformed or
+// hand-edited line is ignored rather than failing the backup.
+pub fn load_previous_backup(destination: str, set_name: str, source_dir: str) -> (bool, str, Map<str, Entry>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let backups_dir = "$destination/backups"
+    let index_file_prefix = "$set_name."
+    let newest_stamp = ""
+    for backup_file in std.sys.Fs.list(backups_dir)? {
+        if backup_file.kind != .File {
+            continue
+        }
+        if !backup_file.name.starts_with(index_file_prefix) {
+            continue
+        }
+        let stamp = backup_file.name[index_file_prefix.len()..backup_file.name.len()].clone()
+        if is_instance_stamp(stamp) && stamp > newest_stamp {
+            newest_stamp = stamp
+        }
+    }
+    if newest_stamp.is_empty() {
+        return (false, "", Map.new())
+    }
+    let previous_backup_time = instance_stamp_to_iso(newest_stamp)
+    let previous_source_matches = false
+    let previous_entries: Map<str, Entry> = Map.new()
+    // A previous index that is not even UTF-8 is ignored for
+    // indicator purposes; it must not stop a new backup.
+    let decoded_previous_index = try std.text.from_utf8(std.sys.Fs.read(index_path(destination, set_name, newest_stamp))?)
+    if decoded_previous_index is .Err(_) {
+        return (true, previous_backup_time, previous_entries)
+    }
+    let .Ok(previous_index_text) = decoded_previous_index else { return (true, previous_backup_time, previous_entries) }
+    for index_line in previous_index_text.lines() {
+        if index_line.starts_with("SOURCE ") {
+            let previous_source = index_line[7..index_line.len()].clone()
+            previous_source_matches = normalized_path(previous_source) == normalized_path(source_dir)
+            continue
+        }
+        if !previous_source_matches {
+            continue
+        }
+        let .Some(previous_entry) = parse_entry(index_line) else { continue }
+        previous_entries.insert("${previous_entry.kind}:${previous_entry.path}", move previous_entry)
+    }
+    (true, previous_backup_time, previous_entries)
+}
+
+// Node's first indicator character for a file, from
+// lib/backup-source.js: a when the file was not in the previous
+// backup, - when size, ctime and mtime all match the previous entry
+// and it was not modified after that backup, u otherwise. Node also
+// has c for an unchanged file re-hashed under --check-hash, which
+// this rewrite does not have yet.
+pub fn file_modified_indicator(previous_entry: Option<Entry>, current_size: u64, current_ctime: str, current_mtime: str, previous_backup_time: str) -> str {
+    let .Some(previous) = previous_entry else { return "a" }
+    let unchanged_since_previous = previous.size == current_size
+        && previous.ctime == current_ctime
+        && previous.mtime == current_mtime
+        && current_mtime <= previous_backup_time
+    if unchanged_since_previous {
+        return "-"
+    }
+    "u"
+}
+
+// Node's first indicator character for a directory: a on the first
+// backup, u when it was in the previous backup and modified after
+// it, - otherwise. That makes a brand-new directory in a later
+// backup show -, not a; that is Node's behaviour, kept as-is.
+pub fn directory_modified_indicator(has_previous_backup: bool, previous_entry: Option<Entry>, current_mtime: str, previous_backup_time: str) -> str {
+    if !has_previous_backup {
+        return "a"
+    }
+    if previous_entry.is_some() && current_mtime > previous_backup_time {
+        return "u"
+    }
+    "-"
+}
+
+// Node's second indicator character: + when the blob was newly
+// stored, = when it was already in the store, - when the file is
+// unchanged and nothing was stored. A self-healing rewrite of a
+// missing or corrupt blob for an unchanged file shows -+, where
+// Node would not have noticed the blob was gone.
+pub fn stored_indicator(modified_indicator: str, newly_stored: bool) -> str {
+    if newly_stored {
+        return "+"
+    }
+    if modified_indicator == "-" {
+        return "-"
+    }
+    "="
+}
+
+test "verbose indicators" {
+    let previous_file = Entry {
+        kind: "F",
+        mode: "100644",
+        ctime: "2026-12-27T10:00:00.000Z",
+        mtime: "2026-12-27T10:00:00.000Z",
+        size: 5,
+        hash: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        variant: 0,
+        path: "x.txt",
+    }
+    let backup_time = "2026-12-27T11:00:00.000Z"
+    assert file_modified_indicator(.None, 5, "2026-12-27T10:00:00.000Z", "2026-12-27T10:00:00.000Z", backup_time) == "a"
+    assert file_modified_indicator(.Some(previous_file.clone()), 5, "2026-12-27T10:00:00.000Z", "2026-12-27T10:00:00.000Z", backup_time) == "-"
+    assert file_modified_indicator(.Some(previous_file.clone()), 6, "2026-12-27T10:00:00.000Z", "2026-12-27T10:00:00.000Z", backup_time) == "u"
+    assert file_modified_indicator(.Some(previous_file.clone()), 5, "2026-12-27T10:00:00.000Z", "2026-12-27T12:00:00.000Z", backup_time) == "u"
+    assert directory_modified_indicator(false, .None, "2026-12-27T10:00:00.000Z", backup_time) == "a"
+    assert directory_modified_indicator(true, .None, "2026-12-27T10:00:00.000Z", backup_time) == "-"
+    assert directory_modified_indicator(true, .Some(previous_file.clone()), "2026-12-27T12:00:00.000Z", backup_time) == "u"
+    assert directory_modified_indicator(true, .Some(previous_file.clone()), "2026-12-27T10:00:00.000Z", backup_time) == "-"
+    assert stored_indicator("a", true) == "+"
+    assert stored_indicator("a", false) == "="
+    assert stored_indicator("u", true) == "+"
+    assert stored_indicator("u", false) == "="
+    assert stored_indicator("-", false) == "-"
+    assert stored_indicator("-", true) == "+"
 }

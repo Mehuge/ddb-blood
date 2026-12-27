@@ -26,7 +26,8 @@ blood run -- restore --to /tmp/ddb-dest --output /tmp/ddb-out
 
 Options: `--set-name NAME` (default `default`), `--when current|STAMP`
 (restore/verify), `--exclude PATTERN` / `--include PATTERN` (repeatable,
-interleaved in argument order) and `--deep-scan`.
+interleaved in argument order), `--deep-scan`, `--verbose` and
+`--terse` (backup only).
 
 Include/exclude patterns follow Node's manual: rules are evaluated in
 order, the last matching rule wins, and anything unmatched is included.
@@ -55,6 +56,33 @@ Deviations from Node's `filter.js`: it builds a regex, so `?`, `[ ]`,
 a component (`a**b`) behaves like `*`. The manual's any-depth bare
 name is followed even though the anchored regex in `filter.js` only
 matches it at the root.
+
+`--verbose` lists every directory and file backed up on stdout, with
+Node's two-character indicator and the full path:
+
+```
+a- /home/user/Documents
+a+ /home/user/Documents/notes.txt
+a= /home/user/Documents/copy-of-notes.txt
+-- /home/user/Documents/unchanged.txt
+u+ /home/user/Documents/edited.txt
+```
+
+First character: `a` added (not in the previous backup of this set),
+`u` updated, `-` unchanged (same size, ctime and mtime as the
+previous index). Second character: `+` blob newly stored, `=` blob
+already in the store, `-` nothing stored (unchanged files, and
+directories always). Excluded and skipped entries are not listed.
+A brand-new directory in a later backup shows `--`, not `a-`; that
+is Node's behaviour, kept as-is. Node's `c` (unchanged file
+re-hashed under `--check-hash`) is not implemented. The indicators
+are reporting only: every file is still hashed and its blob
+verified, so a missing or corrupt blob for an unchanged file is
+rewritten and shows `-+`. `--terse` prints only files whose blob
+was newly stored, in the same format, and is overridden by
+`--verbose`. The periodic progress line is suppressed under both,
+since verbose already lists everything and terse means minimal
+output; the start line (stderr) is suppressed under `--terse` only.
 
 Backup prints a start line and a progress line about once a second
 (files/folders/bytes/stored/skipped) to stderr, and writes

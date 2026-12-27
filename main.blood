@@ -3,7 +3,7 @@ namespace ddb_blood
 pub fn usage() -> str {
     """
 ddb (Blood rewrite, phase 1: local hash-v5 only)
-  ddb backup  --from SRC --to DEST [--set-name NAME] [--exclude PATTERN] [--include PATTERN]... [--deep-scan]
+  ddb backup  --from SRC --to DEST [--set-name NAME] [--exclude PATTERN] [--include PATTERN]... [--deep-scan] [--verbose] [--terse]
   ddb restore --to DEST --output DIR [--set-name NAME] [--when current|STAMP]
   ddb verify  --to DEST [--set-name NAME] [--when current|STAMP]
 """
@@ -18,6 +18,8 @@ pub struct Options {
     pub when: str
     pub filter_rules: Vec<FilterRule>
     pub deep_scan: bool
+    pub verbose: bool
+    pub terse: bool
 }
 
 // .None means the arguments were not understood: an unknown flag, a flag
@@ -34,12 +36,24 @@ pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
         when: "current",
         filter_rules: [],
         deep_scan: false,
+        verbose: false,
+        terse: false,
     }
     let argument_index: u64 = 0
     while argument_index < arguments.len() {
         let argument = arguments[argument_index]
         if argument == "--deep-scan" {
             options.deep_scan = true
+            argument_index += 1
+            continue
+        }
+        if argument == "--verbose" {
+            options.verbose = true
+            argument_index += 1
+            continue
+        }
+        if argument == "--terse" {
+            options.terse = true
             argument_index += 1
             continue
         }
@@ -83,7 +97,11 @@ pub fn run(arguments: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys
             std.sys.Stdio.eprintln("error: backup needs --from SRC --to DEST")
             return 2
         }
-        return backup(options.source_dir, options.destination, options.set_name, move options.filter_rules, options.deep_scan)?
+        return backup(options.source_dir, options.destination, options.set_name, move options.filter_rules, BackupFlags {
+            deep_scan: options.deep_scan,
+            verbose: options.verbose,
+            terse: options.terse,
+        })?
     }
     if options.command == "restore" {
         if options.destination.is_empty() || options.output_dir.is_empty() {
@@ -110,7 +128,7 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
 }
 
 test "parse args" {
-    let .Some(options) = parse_args(["backup", "--from", "/src", "--to", "/dest", "--exclude", "*.log", "--include", "keep.log", "--deep-scan"]) else { assert false }
+    let .Some(options) = parse_args(["backup", "--from", "/src", "--to", "/dest", "--exclude", "*.log", "--include", "keep.log", "--deep-scan", "--verbose", "--terse"]) else { assert false }
     assert options.command == "backup"
     assert options.source_dir == "/src"
     assert options.destination == "/dest"
@@ -123,6 +141,8 @@ test "parse args" {
     assert options.filter_rules[1].include
     assert options.filter_rules[1].pattern == "keep.log"
     assert options.deep_scan
+    assert options.verbose
+    assert options.terse
 }
 
 test "parse args rejects nonsense" {
