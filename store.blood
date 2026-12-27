@@ -1,0 +1,72 @@
+namespace ddb_blood
+
+// hash-v5 blob layout: <dest>/files.db/aa/bb/<rest-of-hash>.<size>
+// where aa/bb are the first 4 hex digits of the SHA-256, size is the
+// uncompressed byte count, and the blob body is a plain gzip stream
+// (Node zlib.createGzip() defaults; any gzip reader can read it).
+pub fn blob_path(dest: str, hash: str, size: u64) -> str {
+    "${dest}/files.db/${hash[0..2]}/${hash[2..4]}/${hash[4..hash.len()]}.$size"
+}
+
+pub fn blob_dir(dest: str, hash: str) -> str {
+    "${dest}/files.db/${hash[0..2]}/${hash[2..4]}"
+}
+
+pub fn index_path(dest: str, setname: str, when: str) -> str {
+    "${dest}/backups/${setname}.${when}"
+}
+
+// Initialise a destination like Node LocalBackup.connect(create=true):
+// files.db/, backups/, config.json {"version":1,"fstype":"hash-v5","saved":...}
+// Returns false if an existing config names a different fstype.
+pub fn open_store(dest: str, create: bool) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    if create {
+        std.sys.Fs.make_dir_all("${dest}/files.db")?
+        std.sys.Fs.make_dir_all("${dest}/backups")?
+        let config = "${dest}/config.json"
+        if !(std.sys.Fs.exists(config) ?? false) {
+            let saved = iso_millis(std.sys.Clock.wall())
+            std.sys.write_text(config, "{\"version\":1,\"fstype\":\"hash-v5\",\"saved\":\"$saved\"}")?
+            return true
+        }
+    }
+    let text = std.sys.Fs.read_text("${dest}/config.json")?
+    text.contains("hash-v5")
+}
+
+// Store data as a gzip blob if absent. Returns true if newly stored.
+pub fn put_blob(dest: str, data: [u8], hash: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = blob_path(dest, hash, data.len())
+    if std.sys.Fs.exists(path) ?? false {
+        return false
+    }
+    std.sys.Fs.make_dir_all(blob_dir(dest, hash))?
+    std.sys.Fs.write(path, std.compress.gzip.compress(data))?
+    true
+}
+
+// None means the blob is not valid gzip (corrupt), as opposed to an IO error.
+pub fn read_blob(dest: str, hash: str, size: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let packed = std.sys.Fs.read(blob_path(dest, hash, size))?
+    let cap = size
+    if cap == 0 {
+        cap = 1
+    }
+    let data = std.compress.gzip.decompress(packed, cap) ?? []
+    if data.is_empty() && size > 0 {
+        return .None
+    }
+    .Some(data)
+}
+
+test "blob path layout" {
+    let hash = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899"
+    assert blob_path("/dest", hash, 42) == "/dest/files.db/aa/bb/ccddeeff00112233445566778899aabbccddeeff00112233445566778899.42"
+}
+
+test "gzip roundtrip" {
+    let data = std.bytes.of_str("hello hello hello")
+    let packed = std.compress.gzip.compress(data)
+    let back = std.compress.gzip.decompress(packed, 1000)?
+    assert sha256_hex(back) == sha256_hex(data)
+}

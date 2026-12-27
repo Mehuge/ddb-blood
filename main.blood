@@ -1,0 +1,96 @@
+namespace ddb_blood
+
+pub fn usage() -> str {
+    "ddb (Blood rewrite, phase 1: local hash-v5 only)\n  blood run -- backup  --from SRC --to DEST [--set-name NAME] [--exclude PATTERN]...\n  blood run -- restore --to DEST --output DIR [--set-name NAME] [--when current|STAMP]\n  blood run -- verify  --to DEST [--set-name NAME] [--when current|STAMP]\n"
+}
+
+pub struct Options {
+    pub command: str
+    pub from: str
+    pub to: str
+    pub output: str
+    pub setname: str
+    pub when: str
+    pub excludes: Vec<str>
+}
+
+pub fn parse_args(args: Vec<str>) -> Options {
+    let opts = Options {
+        command: "",
+        from: "",
+        to: "",
+        output: "",
+        setname: "default",
+        when: "current",
+        excludes: [],
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--from" && i + 1 < args.len() {
+            opts.from = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if arg == "--to" && i + 1 < args.len() {
+            opts.to = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if arg == "--output" && i + 1 < args.len() {
+            opts.output = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if arg == "--set-name" && i + 1 < args.len() {
+            opts.setname = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if arg == "--when" && i + 1 < args.len() {
+            opts.when = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if arg == "--exclude" && i + 1 < args.len() {
+            opts.excludes.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if opts.command.is_empty() {
+            opts.command = arg.clone()
+        }
+        i += 1
+    }
+    opts
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let opts = parse_args(args)
+    if opts.command == "backup" && !opts.from.is_empty() && !opts.to.is_empty() {
+        return backup(opts.from, opts.to, opts.setname, opts.excludes)?
+    }
+    if opts.command == "restore" && !opts.to.is_empty() && !opts.output.is_empty() {
+        return restore(opts)?
+    }
+    if opts.command == "verify" && !opts.to.is_empty() {
+        return verify(opts)?
+    }
+    std.sys.Stdio.eprintln(usage())
+    2
+}
+
+pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        run(std.os.args())?
+    }
+}
+
+test "parse args" {
+    let opts = parse_args(["backup", "--from", "/src", "--to", "/dest", "--exclude", "*.log"])
+    assert opts.command == "backup"
+    assert opts.from == "/src"
+    assert opts.to == "/dest"
+    assert opts.setname == "default"
+    assert opts.excludes.len() == 1
+}

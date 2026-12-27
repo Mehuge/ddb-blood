@@ -1,0 +1,82 @@
+namespace ddb_blood
+
+// One line of a backup instance index (backups/<set>.<when>), format V2:
+//   F uid:gid:mode ctime mtime - size hash variant "path"
+// Directories use type D, hash "-", variant 0, size 0 in the file
+// (Node's parser forces D size to 0 whatever is written).
+pub struct Entry {
+    pub kind: str
+    pub mode: str
+    pub ctime: str
+    pub mtime: str
+    pub size: u64
+    pub hash: str
+    pub variant: u64
+    pub path: str
+}
+
+pub fn format_entry(e: Entry) -> str {
+    let quoted = std.json.encode(e.path)
+    "${e.kind} ::${e.mode} ${e.ctime} ${e.mtime} - ${e.size} ${e.hash} ${e.variant} $quoted"
+}
+
+pub fn parse_entry(line: str) -> Option<Entry> {
+    let step1 = split_first(line)
+    if step1.0 != "F" && step1.0 != "D" {
+        return .None
+    }
+    let step2 = split_first(step1.1)
+    let step3 = split_first(step2.1)
+    let step4 = split_first(step3.1)
+    let step5 = split_first(step4.1)
+    let step6 = split_first(step5.1)
+    let step7 = split_first(step6.1)
+    let step8 = split_first(step7.1)
+    let path = std.json.decode<str>(step8.1) ?? ""
+    if path.is_empty() && step8.1 != "\"\"" {
+        return .None
+    }
+    .Some(Entry {
+        kind: step1.0,
+        mode: mode_part(step2.0),
+        ctime: step3.0,
+        mtime: step4.0,
+        size: std.num.parse_u64(step6.0) ?? 0,
+        hash: step7.0,
+        variant: std.num.parse_u64(step8.0) ?? 0,
+        path: path,
+    })
+}
+
+pub fn mode_part(token: str) -> str {
+    let parts = token.split(":")
+    parts[parts.len() - 1].clone()
+}
+
+test "entry roundtrip" {
+    let e = Entry {
+        kind: "F",
+        mode: "100644",
+        ctime: "2026-12-27T10:00:00.000Z",
+        mtime: "2026-12-27T10:00:00.000Z",
+        size: 5,
+        hash: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        variant: 0,
+        path: "a b/c.txt",
+    }
+    let line = format_entry(e)
+    assert line == "F ::100644 2026-12-27T10:00:00.000Z 2026-12-27T10:00:00.000Z - 5 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad 0 \"a b/c.txt\""
+    let back = parse_entry(line)
+    assert back.is_some()
+    let got = back ?? e
+    assert got.path == "a b/c.txt"
+    assert got.size == 5
+    assert got.mode == "100644"
+}
+
+test "parse node-style line with uid gid" {
+    let line = "F 501:20:100644 2026-12-27T10:00:00.000Z 2026-12-27T10:00:00.000Z - 5 abc 0 \"x.txt\""
+    let got = parse_entry(line) ?? Entry { kind: "?", mode: "", ctime: "", mtime: "", size: 0, hash: "", variant: 0, path: "" }
+    assert got.mode == "100644"
+    assert got.hash == "abc"
+}

@@ -1,0 +1,113 @@
+namespace ddb_blood
+
+pub fn join_path(a: str, b: str) -> str {
+    if a.is_empty() { return b.clone() }
+    if b.is_empty() { return a.clone() }
+    if a.ends_with("/") { return "$a$b" }
+    "$a/$b"
+}
+
+pub fn hex_pair(b: u8) -> str {
+    let digits = "0123456789abcdef"
+    let hi = (b / 16).to_u64()
+    let lo = (b % 16).to_u64()
+    "${digits[hi..hi + 1]}${digits[lo..lo + 1]}"
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    let out = ""
+    for i in 0..32 {
+        out.push(hex_pair(digest[i]))
+    }
+    out
+}
+
+pub fn octal(n: u64) -> str {
+    if n == 0 { return "0" }
+    let digits = "01234567"
+    let out = ""
+    let v = n
+    while v > 0 {
+        let d = v % 8
+        out = "${digits[d..d + 1]}$out"
+        v = v / 8
+    }
+    out
+}
+
+// Node's Date.toISOString(): always milliseconds, e.g. 2026-12-27T10:10:34.123Z
+pub fn iso_millis(t: std.time.Timestamp) -> str {
+    let s = std.time.format_rfc3339(t)
+    let dot = s.find(".") ?? 0
+    if dot == 0 {
+        return "${s[0..s.len() - 1]}.000Z"
+    }
+    let frac = s[dot + 1..s.len() - 1]
+    let padded = "${frac}000"
+    "${s[0..dot]}.${padded[0..3]}Z"
+}
+
+// BackupLog.parseWhen(): ISO with - : . removed, e.g. 20261227T101034123Z
+pub fn instance_stamp(t: std.time.Timestamp) -> str {
+    let iso = iso_millis(t)
+    let out = ""
+    for i in 0..iso.len() {
+        let c = iso[i..i + 1]
+        if c != "-" && c != ":" && c != "." {
+            out.push(c)
+        }
+    }
+    out
+}
+
+pub fn split_first(s: str) -> (str, str) {
+    let at = s.find(" ") ?? 0
+    if at == 0 {
+        return (s.clone(), "")
+    }
+    (s[0..at].clone(), s[at + 1..s.len()].clone())
+}
+
+// Phase-1 exclude subset of Node filter.js: exact path, dir prefix,
+// *.ext suffix, and a single * as prefix/suffix wildcard.
+pub fn excluded(rel: str, patterns: Vec<str>) -> bool {
+    for i in 0..patterns.len() {
+        if matches_pattern(rel, patterns[i]) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn matches_pattern(rel: str, pattern: str) -> bool {
+    if rel == pattern { return true }
+    if rel.starts_with("$pattern/") { return true }
+    let star = pattern.find("*") ?? 0
+    if star == 0 && !pattern.starts_with("*") { return false }
+    let prefix = pattern[0..star]
+    let suffix = pattern[star + 1..pattern.len()]
+    if !prefix.is_empty() && !rel.starts_with(prefix) { return false }
+    if !suffix.is_empty() && !rel.ends_with(suffix) { return false }
+    true
+}
+
+test "sha256 abc" {
+    assert sha256_hex(std.bytes.of_str("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "octal mode" {
+    assert octal(33188) == "100644"
+    assert octal(16877) == "40755"
+}
+
+test "instance stamp" {
+    assert instance_stamp(std.time.Timestamp { ns: 0 }) == "19700101T000000000Z"
+    assert iso_millis(std.time.Timestamp { ns: 0 }) == "1970-01-01T00:00:00.000Z"
+}
+
+test "exclude patterns" {
+    assert excluded("node_modules/x.js", ["node_modules"])
+    assert excluded("a/b.log", ["*.log"])
+    assert !excluded("a/b.txt", ["*.log"])
+}
