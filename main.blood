@@ -3,7 +3,7 @@ namespace ddb_blood
 pub fn usage() -> str {
     """
 ddb (Blood rewrite, phase 1: local hash-v5 only)
-  ddb backup  --from SRC --to DEST [--set-name NAME] [--exclude PATTERN]...
+  ddb backup  --from SRC --to DEST [--set-name NAME] [--exclude PATTERN] [--include PATTERN]... [--deep-scan]
   ddb restore --to DEST --output DIR [--set-name NAME] [--when current|STAMP]
   ddb verify  --to DEST [--set-name NAME] [--when current|STAMP]
 """
@@ -16,7 +16,8 @@ pub struct Options {
     pub output_dir: str
     pub set_name: str
     pub when: str
-    pub excludes: Vec<str>
+    pub filter_rules: Vec<FilterRule>
+    pub deep_scan: bool
 }
 
 // .None means the arguments were not understood: an unknown flag, a flag
@@ -31,11 +32,17 @@ pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
         output_dir: "",
         set_name: "default",
         when: "current",
-        excludes: [],
+        filter_rules: [],
+        deep_scan: false,
     }
     let argument_index: u64 = 0
     while argument_index < arguments.len() {
         let argument = arguments[argument_index]
+        if argument == "--deep-scan" {
+            options.deep_scan = true
+            argument_index += 1
+            continue
+        }
         if argument.starts_with("--") {
             if argument_index + 1 >= arguments.len() {
                 return .None
@@ -50,7 +57,8 @@ pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
                 "--output" => options.output_dir = flag_value.clone(),
                 "--set-name" => options.set_name = flag_value.clone(),
                 "--when" => options.when = flag_value.clone(),
-                "--exclude" => options.excludes.push(flag_value.clone()),
+                "--exclude" => options.filter_rules.push(exclude_rule(flag_value)),
+                "--include" => options.filter_rules.push(include_rule(flag_value)),
                 _ => return .None,
             }
             argument_index += 2
@@ -75,7 +83,7 @@ pub fn run(arguments: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys
             std.sys.Stdio.eprintln("error: backup needs --from SRC --to DEST")
             return 2
         }
-        return backup(options.source_dir, options.destination, options.set_name, options.excludes)?
+        return backup(options.source_dir, options.destination, options.set_name, move options.filter_rules, options.deep_scan)?
     }
     if options.command == "restore" {
         if options.destination.is_empty() || options.output_dir.is_empty() {
@@ -102,15 +110,19 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
 }
 
 test "parse args" {
-    let .Some(options) = parse_args(["backup", "--from", "/src", "--to", "/dest", "--exclude", "*.log"]) else { assert false }
+    let .Some(options) = parse_args(["backup", "--from", "/src", "--to", "/dest", "--exclude", "*.log", "--include", "keep.log", "--deep-scan"]) else { assert false }
     assert options.command == "backup"
     assert options.source_dir == "/src"
     assert options.destination == "/dest"
     assert options.output_dir == ""
     assert options.set_name == "default"
     assert options.when == "current"
-    assert options.excludes.len() == 1
-    assert options.excludes[0] == "*.log"
+    assert options.filter_rules.len() == 2
+    assert !options.filter_rules[0].include
+    assert options.filter_rules[0].pattern == "*.log"
+    assert options.filter_rules[1].include
+    assert options.filter_rules[1].pattern == "keep.log"
+    assert options.deep_scan
 }
 
 test "parse args rejects nonsense" {

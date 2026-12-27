@@ -25,10 +25,36 @@ blood run -- restore --to /tmp/ddb-dest --output /tmp/ddb-out
 ```
 
 Options: `--set-name NAME` (default `default`), `--when current|STAMP`
-(restore/verify), `--exclude PATTERN` (repeatable; exact path, directory
-prefix, `*.ext`, single-`*` wildcard — a subset of Node's filter). A bare
-name with no slash or star, e.g. `--exclude .git`, matches that name at
-any depth, so every repo's `.git` under the source is pruned.
+(restore/verify), `--exclude PATTERN` / `--include PATTERN` (repeatable,
+interleaved in argument order) and `--deep-scan`.
+
+Include/exclude patterns follow Node's manual: rules are evaluated in
+order, the last matching rule wins, and anything unmatched is included.
+
+| Pattern | Matches |
+|---|---|
+| `node_modules` | Any file or folder named exactly `node_modules`, any depth |
+| `*.log` | `.log` files in the root of the source only |
+| `**/*.log` | `.log` files at any depth |
+| `dist/` | Any folder named `dist` (a file named `dist` is kept) |
+| `src/**` | Everything under `src/` (`src` itself is kept) |
+| `**` | Everything |
+
+`*` matches within one path component; `**` as a whole component
+matches across components. A pattern matching a folder matches
+everything under it. Patterns containing a slash are anchored at the
+source root. So `--exclude '**/*.log' --include keep.log` drops logs
+everywhere except `keep.log`.
+
+Like Node, an excluded folder is pruned, so a later `--include`
+beneath it is never seen — unless `--deep-scan` is given, which scans
+excluded folders for subfolders a later rule re-includes (files
+sitting directly in an excluded folder are not rescued, as in Node).
+Deviations from Node's `filter.js`: it builds a regex, so `?`, `[ ]`,
+`+` act as regex syntax there; here they are literal, and `**` inside
+a component (`a**b`) behaves like `*`. The manual's any-depth bare
+name is followed even though the anchored regex in `filter.js` only
+matches it at the root.
 
 Backup prints a start line and a progress line about once a second
 (files/folders/bytes/stored/skipped) to stderr, and writes
@@ -100,7 +126,6 @@ That test still needs running — on a Mac it is two commands each way.
 - No incremental shortcut: every file is hashed every backup (Node reuses
   the last index when mtime/ctime/size are unchanged).
 - Symlinks and special files are skipped (counted), as in Node.
-- Exclude patterns are a subset of Node's glob filter (no `**` semantics).
 - No `list`/`clean`/`rm`/`cat`, no hash-v3/v4, no server/auth/remote.
 - `current` is a copy of the newest index, not a hard link.
 - Sizes are written in full; Node's `size|0` truncates above 2 GiB in the
@@ -113,7 +138,8 @@ That test still needs running — on a Mac it is two commands each way.
 - `restore.blood` — restore and verify
 - `store.blood` — hash-v5 blob paths, config, gzip blob IO
 - `index.blood` — V2 index entry format/parse
-- `util.blood` — hex, octal, ISO timestamps, exclude matching
+- `filter.blood` — include/exclude glob rules
+- `util.blood` — hex, octal, ISO timestamps, path helpers
 
 SHA-256 is `std.crypto.sha256`; gzip is `std.compress.gzip`. Both are in
 Blood's std — nothing had to be implemented or faked. Note the pre-alpha

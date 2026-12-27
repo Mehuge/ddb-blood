@@ -24,12 +24,14 @@ pub fn stats_json(stats: Stats, elapsed_ms: u64) -> str {
 pub struct BackupRun {
     pub destination: str
     pub set_name: str
+    pub filter_rules: Vec<FilterRule>
+    pub deep_scan: bool
     pub started_at: u64
     pub last_progress_report_at: u64
     pub last_index_flush_at: u64
 }
 
-pub fn backup(source_dir: str, destination: str, set_name: str, excludes: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+pub fn backup(source_dir: str, destination: str, set_name: str, move filter_rules: Vec<FilterRule>, deep_scan: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     if !is_safe_instance_name(set_name) {
         std.sys.Stdio.eprintln("error: unsafe set name $set_name")
         return 2
@@ -45,6 +47,8 @@ pub fn backup(source_dir: str, destination: str, set_name: str, excludes: Vec<st
     let run = BackupRun {
         destination: destination.clone(),
         set_name: set_name.clone(),
+        filter_rules: filter_rules,
+        deep_scan: deep_scan,
         started_at: started_at,
         last_progress_report_at: started_at,
         // Zero, so the first progress report also flushes the running
@@ -62,7 +66,7 @@ pub fn backup(source_dir: str, destination: str, set_name: str, excludes: Vec<st
     // line until the backup actually completes.
     std.sys.write_text(index_path(destination, set_name, "running"), index_text)?
     let stats = new_stats()
-    walk(source_dir, "", mut run, excludes, mut stats, mut index_text)?
+    walk(source_dir, "", mut run, mut stats, mut index_text)?
     let nanoseconds_per_millisecond: u64 = 1000000
     let elapsed_ms = (std.sys.Clock.now() - started_at) / nanoseconds_per_millisecond
     index_text.push("V2 STATUS OK ${stats_json(stats, elapsed_ms)}\n")
@@ -93,7 +97,7 @@ pub fn report_progress_if_due(mut run: BackupRun, stats: Stats, index_text: str)
     std.sys.write_text(index_path(run.destination, run.set_name, "running"), index_text)?
 }
 
-pub fn walk(directory: str, relative_path: str, mut run: BackupRun, excludes: Vec<str>, mut stats: Stats, mut index_text: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+pub fn walk(directory: str, relative_path: str, mut run: BackupRun, mut stats: Stats, mut index_text: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let directory_stat = std.sys.Fs.stat(directory)?
     stats.folders += 1
     append_entry(mut index_text, Entry {
@@ -111,18 +115,25 @@ pub fn walk(directory: str, relative_path: str, mut run: BackupRun, excludes: Ve
     for directory_entry in directory_entries {
         report_progress_if_due(mut run, stats, index_text)?
         let child_relative_path = join_path(relative_path, directory_entry.name)
-        if excluded(child_relative_path, excludes) {
-            stats.skipped += 1
-            continue
-        }
         let child_path = join_path(directory, directory_entry.name)
         if normalized_path(child_path) == normalized_path(run.destination) {
             std.sys.Stdio.eprintln("skipping destination inside source: $child_path")
             stats.skipped += 1
             continue
         }
+        if path_is_ignored(child_relative_path, directory_entry.kind == .Dir, run.filter_rules) {
+            stats.skipped += 1
+            // Like Node, an excluded folder is pruned: a later
+            // --include beneath it is never seen. --deep-scan is
+            // Node's opt-in to scan excluded folders anyway, looking
+            // for subfolders a later rule re-includes.
+            if run.deep_scan && directory_entry.kind == .Dir {
+                scan_excluded_directory(child_path, child_relative_path, mut run, mut stats, mut index_text)?
+            }
+            continue
+        }
         if directory_entry.kind == .Dir {
-            walk(child_path, child_relative_path, mut run, excludes, mut stats, mut index_text)?
+            walk(child_path, child_relative_path, mut run, mut stats, mut index_text)?
             continue
         }
         if directory_entry.kind == .File {
@@ -154,4 +165,30 @@ pub fn backup_file(file_path: str, relative_path: str, mut run: BackupRun, mut s
         variant: 0,
         path: relative_path.clone(),
     })
+}
+
+// Node's --deep-scan _scanDir: look inside an excluded folder for
+// subfolders that are not excluded (a later --include won), and back
+// those up normally. Files sitting directly in an excluded folder
+// are not rescued, exactly as in Node: only folders are scanned.
+pub fn scan_excluded_directory(directory: str, relative_path: str, mut run: BackupRun, mut stats: Stats, mut index_text: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let directory_entries = std.sys.Fs.list(directory)?
+    directory_entries.sort_by { left, right => std.text.cmp(left.name, right.name) }
+    for directory_entry in directory_entries {
+        report_progress_if_due(mut run, stats, index_text)?
+        if directory_entry.kind != .Dir {
+            continue
+        }
+        let child_relative_path = join_path(relative_path, directory_entry.name)
+        let child_path = join_path(directory, directory_entry.name)
+        if normalized_path(child_path) == normalized_path(run.destination) {
+            continue
+        }
+        if path_is_ignored(child_relative_path, true, run.filter_rules) {
+            stats.skipped += 1
+            scan_excluded_directory(child_path, child_relative_path, mut run, mut stats, mut index_text)?
+            continue
+        }
+        walk(child_path, child_relative_path, mut run, mut stats, mut index_text)?
+    }
 }

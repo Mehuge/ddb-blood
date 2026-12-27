@@ -1,0 +1,210 @@
+namespace ddb_blood
+
+// Include/exclude rules, following Node ddb's MANUAL.md pattern table
+// and lib/filter.js, evaluated in the order given on the command line:
+// the last rule that matches a path decides, and a path no rule
+// matches is included (the manual's implicit `--include **`).
+//
+//   node_modules   any file or folder named exactly that, any depth
+//   *.log          .log files in the root of the source only
+//   **/*.log       .log files at any depth
+//   dist/          any folder named dist (a file named dist is kept)
+//   src/**         everything under src/ (src itself is kept)
+//   **             everything
+//
+// `*` matches within one path component, `**` as a whole component
+// matches across components. A pattern that matches a folder also
+// matches everything under that folder. Patterns containing a slash
+// are anchored at the source root; backslashes in a pattern are
+// treated as slashes, as on Windows in Node.
+//
+// Deliberate deviations from filter.js, which builds a regex and so
+// treats `?`, `[ ]`, `+` and friends as regex syntax: here they are
+// literal characters, and `**` inside a component (a**b) behaves
+// like `*` instead of crossing slashes. The manual's any-depth bare
+// name is followed even though filter.js's anchored regex only
+// matches it at the root; that is the documented, expected behaviour.
+pub struct FilterRule {
+    pub include: bool
+    pub pattern: str
+}
+
+pub fn exclude_rule(pattern: str) -> FilterRule {
+    FilterRule { include: false, pattern: pattern.clone() }
+}
+
+pub fn include_rule(pattern: str) -> FilterRule {
+    FilterRule { include: true, pattern: pattern.clone() }
+}
+
+pub fn path_is_ignored(relative_path: str, is_directory: bool, rules: Vec<FilterRule>) -> bool {
+    let ignored = false
+    for rule in rules {
+        if pattern_matches_path(rule.pattern, relative_path, is_directory) {
+            ignored = !rule.include
+        }
+    }
+    ignored
+}
+
+priv fn pattern_matches_path(pattern: str, relative_path: str, is_directory: bool) -> bool {
+    let normalized_pattern = pattern.replace("\\", "/")
+    let directory_only = normalized_pattern.ends_with("/")
+    let trimmed_pattern = without_trailing_slashes(normalized_pattern)
+    if trimmed_pattern.is_empty() { return false }
+    let anchored_pattern = without_leading_slash_and_dot(trimmed_pattern)
+    if anchored_pattern.is_empty() { return false }
+    let path_components = relative_path.split("/")
+    if !anchored_pattern.contains("/") && !anchored_pattern.contains("*") {
+        return bare_name_matches(path_components, anchored_pattern, directory_only, is_directory)
+    }
+    let pattern_components = anchored_pattern.split("/")
+    // A pattern matching a folder matches everything under it, so try
+    // the whole path and then each ancestor folder of the path. The
+    // ancestor is a folder by construction, so a directory-only
+    // pattern (dist/) still matches paths under a dist folder.
+    let components_to_try = path_components.len()
+    while components_to_try >= 1 {
+        let matched_is_whole_path = components_to_try == path_components.len()
+        if !directory_only || !matched_is_whole_path || is_directory {
+            if components_match(pattern_components, path_components, 0, 0, components_to_try) {
+                return true
+            }
+        }
+        if components_to_try == 1 { return false }
+        components_to_try -= 1
+    }
+    false
+}
+
+priv fn without_leading_slash_and_dot(pattern: str) -> str {
+    let trimmed = pattern.clone()
+    while trimmed.starts_with("/") {
+        trimmed = trimmed[1..trimmed.len()].clone()
+    }
+    if trimmed.starts_with("./") {
+        return trimmed[2..trimmed.len()].clone()
+    }
+    trimmed
+}
+
+priv fn bare_name_matches(path_components: Vec<str>, name: str, directory_only: bool, is_directory: bool) -> bool {
+    let component_index: u64 = 0
+    while component_index < path_components.len() {
+        if path_components[component_index] == name {
+            let is_last_component = component_index + 1 == path_components.len()
+            if !directory_only || !is_last_component || is_directory {
+                return true
+            }
+        }
+        component_index += 1
+    }
+    false
+}
+
+// Match pattern components against the first `path_component_count`
+// path components. A `**` component matches zero or more whole
+// components, except as the last pattern component (src/**), where
+// it must match at least one: everything under src, not src itself.
+priv fn components_match(pattern_components: Vec<str>, path_components: Vec<str>, pattern_index: u64, path_index: u64, path_component_count: u64) -> bool {
+    if pattern_index == pattern_components.len() {
+        return path_index == path_component_count
+    }
+    let pattern_component = pattern_components[pattern_index]
+    if pattern_component == "**" {
+        let is_last_pattern_component = pattern_index + 1 == pattern_components.len()
+        if is_last_pattern_component {
+            return path_index < path_component_count
+        }
+        let skipped_to = path_index
+        while skipped_to <= path_component_count {
+            if components_match(pattern_components, path_components, pattern_index + 1, skipped_to, path_component_count) {
+                return true
+            }
+            skipped_to += 1
+        }
+        return false
+    }
+    if path_index >= path_component_count { return false }
+    if !component_matches(pattern_component, path_components[path_index]) { return false }
+    components_match(pattern_components, path_components, pattern_index + 1, path_index + 1, path_component_count)
+}
+
+// Wildcard match within one component: `*` matches any run of
+// characters (never a slash, by construction), everything else is
+// literal. Byte-wise, so multi-byte characters compare correctly.
+priv fn component_matches(pattern_component: str, path_component: str) -> bool {
+    component_matches_from(pattern_component, 0, path_component, 0)
+}
+
+priv fn component_matches_from(pattern_component: str, pattern_index: u64, path_component: str, path_index: u64) -> bool {
+    if pattern_index == pattern_component.len() {
+        return path_index == path_component.len()
+    }
+    if pattern_component.byte(pattern_index) == 42 {
+        // `*`: try matching the rest of the pattern at every
+        // remaining position in the component.
+        let skipped_to = path_index
+        while skipped_to <= path_component.len() {
+            if component_matches_from(pattern_component, pattern_index + 1, path_component, skipped_to) {
+                return true
+            }
+            skipped_to += 1
+        }
+        return false
+    }
+    if path_index >= path_component.len() { return false }
+    if pattern_component.byte(pattern_index) != path_component.byte(path_index) { return false }
+    component_matches_from(pattern_component, pattern_index + 1, path_component, path_index + 1)
+}
+
+test "manual pattern examples" {
+    assert path_is_ignored("node_modules", true, [exclude_rule("node_modules")])
+    assert path_is_ignored("a/b/node_modules/pkg/index.js", false, [exclude_rule("node_modules")])
+    assert !path_is_ignored("a/node_modules.txt", false, [exclude_rule("node_modules")])
+    assert path_is_ignored("a.log", false, [exclude_rule("*.log")])
+    assert !path_is_ignored("sub/a.log", false, [exclude_rule("*.log")])
+    assert path_is_ignored("a.log", false, [exclude_rule("**/*.log")])
+    assert path_is_ignored("sub/deep/a.log", false, [exclude_rule("**/*.log")])
+    assert !path_is_ignored("sub/a.txt", false, [exclude_rule("**/*.log")])
+    assert path_is_ignored("dist", true, [exclude_rule("dist/")])
+    assert path_is_ignored("a/dist/bundle.js", false, [exclude_rule("dist/")])
+    assert !path_is_ignored("dist", false, [exclude_rule("dist/")])
+    assert !path_is_ignored("a/dist", false, [exclude_rule("dist/")])
+    assert path_is_ignored("src/main.txt", false, [exclude_rule("src/**")])
+    assert path_is_ignored("src/deep/nested.txt", false, [exclude_rule("src/**")])
+    assert !path_is_ignored("src", true, [exclude_rule("src/**")])
+    assert !path_is_ignored("other/main.txt", false, [exclude_rule("src/**")])
+}
+
+test "glob details" {
+    assert path_is_ignored("anything/at/all.txt", false, [exclude_rule("**")])
+    assert path_is_ignored(".git/config", false, [exclude_rule(".git")])
+    assert path_is_ignored("repo/.git/objects/ab/cdef", false, [exclude_rule(".git")])
+    assert !path_is_ignored("repo/.gitignore", false, [exclude_rule(".git")])
+    assert !path_is_ignored("abc", false, [exclude_rule("ab*bc")])
+    assert path_is_ignored("abxbc", false, [exclude_rule("ab*bc")])
+    assert path_is_ignored("a/b/c.txt", false, [exclude_rule("a/*/c.txt")])
+    assert !path_is_ignored("a/b/d/c.txt", false, [exclude_rule("a/*/c.txt")])
+    assert path_is_ignored("a/b/d/c.txt", false, [exclude_rule("a/**/c.txt")])
+    assert path_is_ignored("a/c.txt", false, [exclude_rule("a/**/c.txt")])
+    assert path_is_ignored("b/c/d.txt", false, [exclude_rule("b/c")])
+    assert !path_is_ignored("a/b/c.txt", false, [exclude_rule("b/c")])
+    assert path_is_ignored("src\\deep\\file.txt", false, [exclude_rule("src/**")]) == false
+    assert path_is_ignored("src/deep/file.txt", false, [exclude_rule("src\\**")])
+    assert !path_is_ignored("SRC/file.txt", false, [exclude_rule("src/**")])
+    assert path_is_ignored("what?.txt", false, [exclude_rule("what?.txt")])
+    assert !path_is_ignored("whatx.txt", false, [exclude_rule("what?.txt")])
+    assert !path_is_ignored("a.log", false, [exclude_rule("")])
+    assert !path_is_ignored("a.log", false, [])
+}
+
+test "last matching rule wins" {
+    assert !path_is_ignored("keep.log", false, [exclude_rule("*.log"), include_rule("keep.log")])
+    assert path_is_ignored("keep.log", false, [include_rule("keep.log"), exclude_rule("*.log")])
+    assert path_is_ignored("other.log", false, [exclude_rule("*.log"), include_rule("keep.log")])
+    assert !path_is_ignored("dist/keep.txt", false, [exclude_rule("dist"), include_rule("dist/keep.txt")])
+    assert !path_is_ignored("src/keep.txt", false, [exclude_rule("**"), include_rule("src/**")])
+    assert path_is_ignored("src/keep.txt", false, [include_rule("src/**"), exclude_rule("**")])
+    assert !path_is_ignored("a/b/keep.log", false, [exclude_rule("**/*.log"), include_rule("**/keep.log")])
+}

@@ -72,54 +72,12 @@ pub fn split_first(text: str) -> (str, str) {
     (text[0..space_position].clone(), text[space_position + 1..text.len()].clone())
 }
 
-// Phase-1 exclude subset of Node filter.js: exact path, dir prefix,
-// *.ext suffix, and a single * as prefix/suffix wildcard. A second *
-// in the pattern is treated as a literal character in the suffix.
-// A pattern with no slash and no star (".git", "node_modules") matches
-// that name at any depth, so excluding .git prunes every repo's .git
-// directory under the source, not just a top-level one.
-pub fn excluded(relative_path: str, patterns: Vec<str>) -> bool {
-    for pattern in patterns {
-        if matches_pattern(relative_path, pattern) {
-            return true
-        }
-    }
-    false
-}
-
-pub fn matches_pattern(relative_path: str, pattern: str) -> bool {
-    let pattern_without_trailing_slash = without_trailing_slashes(pattern)
-    if pattern_without_trailing_slash.is_empty() { return false }
-    if relative_path == pattern_without_trailing_slash { return true }
-    if relative_path.starts_with("${pattern_without_trailing_slash}/") { return true }
-    if !pattern_without_trailing_slash.contains("/") && !pattern_without_trailing_slash.contains("*") {
-        return has_path_component(relative_path, pattern_without_trailing_slash)
-    }
-    let star_position = pattern_without_trailing_slash.find("*") ?? pattern_without_trailing_slash.len()
-    if star_position == pattern_without_trailing_slash.len() { return false }
-    let prefix = pattern_without_trailing_slash[0..star_position]
-    let suffix = pattern_without_trailing_slash[star_position + 1..pattern_without_trailing_slash.len()]
-    if relative_path.len() < prefix.len() + suffix.len() { return false }
-    if !prefix.is_empty() && !relative_path.starts_with(prefix) { return false }
-    if !suffix.is_empty() && !relative_path.ends_with(suffix) { return false }
-    true
-}
-
 pub fn without_trailing_slashes(text: str) -> str {
     let trimmed = text.clone()
     while trimmed.len() > 1 && trimmed.ends_with("/") {
         trimmed = trimmed[0..trimmed.len() - 1].clone()
     }
     trimmed
-}
-
-pub fn has_path_component(relative_path: str, component_name: str) -> bool {
-    for path_component in relative_path.split("/") {
-        if path_component == component_name {
-            return true
-        }
-    }
-    false
 }
 
 // Paths as typed on Windows may use backslashes, a trailing slash, or
@@ -158,27 +116,7 @@ test "instance stamp" {
     assert iso_millis(std.time.Timestamp { ns: 0 }) == "1970-01-01T00:00:00.000Z"
 }
 
-test "exclude patterns" {
-    assert excluded("node_modules/x.js", ["node_modules"])
-    assert excluded("a/b.log", ["*.log"])
-    assert !excluded("a/b.txt", ["*.log"])
-    assert !excluded("abc", ["ab*bc"])
-    assert excluded("abxbc", ["ab*bc"])
-}
 
-test "bare exclude name matches at any depth" {
-    assert excluded(".git", [".git"])
-    assert excluded(".git/config", [".git"])
-    assert excluded("repo/.git", [".git"])
-    assert excluded("repo/.git/objects/ab/cdef", [".git"])
-    assert excluded("a/b/node_modules/pkg/index.js", ["node_modules"])
-    assert excluded("repo/.git/config", [".git/"])
-    assert !excluded("repo/.gitignore", [".git"])
-    assert !excluded("repo/my.git/config", [".git"])
-    assert !excluded("repo/git/config", [".git"])
-    assert !excluded("a/b/c.txt", ["b/c"])
-    assert excluded("b/c/d.txt", ["b/c"])
-}
 
 test "path inside comparison" {
     assert path_is_same_or_inside("/dev/backup", "/dev")
