@@ -1,13 +1,24 @@
 namespace ddb_blood
 
-// Header lines (V2 ..., SOURCE ...) are skipped; anything else that is
-// not a well-formed D/F entry fails the whole read, so a corrupt index
-// cannot make restore/verify silently miss files and report success.
-pub fn read_index(destination: str, set_name: str, when: str) -> Vec<Entry> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+pub struct Index {
+    pub source_root: str
+    pub entries: Vec<Entry>
+}
+
+// Header lines (V2 ...) are skipped and the SOURCE root is kept for
+// verbose verify; anything else that is not a well-formed D/F entry
+// fails the whole read, so a corrupt index cannot make restore/verify
+// silently miss files and report success.
+pub fn read_index(destination: str, set_name: str, when: str) -> Index needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let index_text = std.sys.Fs.read_text(index_path(destination, set_name, when))?
+    let source_root = ""
     let entries: Vec<Entry> = []
     for line in index_text.lines() {
-        if line.is_empty() || line.starts_with("V2 ") || line.starts_with("SOURCE ") {
+        if line.is_empty() || line.starts_with("V2 ") {
+            continue
+        }
+        if line.starts_with("SOURCE ") {
+            source_root = line[7..line.len()].clone()
             continue
         }
         let .Some(entry) = parse_entry(line) else {
@@ -16,7 +27,7 @@ pub fn read_index(destination: str, set_name: str, when: str) -> Vec<Entry> need
         }
         entries.push(entry)
     }
-    entries
+    Index { source_root: source_root, entries: entries }
 }
 
 pub fn parent_path(path: str) -> str {
@@ -57,14 +68,20 @@ pub fn restore(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sy
     if !require_store(options.destination, false)? {
         return 1
     }
-    let entries = read_index(options.destination, options.set_name, options.when)?
+    let index = read_index(options.destination, options.set_name, options.when)?
     std.sys.Fs.make_dir_all(options.output_dir)?
     let restored_count: u64 = 0
     let corrupt_count: u64 = 0
-    for entry in entries {
+    for entry in index.entries {
         if entry.kind == "D" {
+            if options.verbose {
+                std.sys.Stdio.write_out("${join_path(options.output_dir, entry.path)}\n")?
+            }
             std.sys.Fs.make_dir_all(join_path(options.output_dir, entry.path))?
             continue
+        }
+        if options.verbose {
+            std.sys.Stdio.write_out("${join_path(options.output_dir, entry.path)}\n")?
         }
         let checked_blob = check_blob(options.destination, entry)?
         if checked_blob is .Good(bytes) {
@@ -94,15 +111,21 @@ pub fn verify(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys
     if !require_store(options.destination, false)? {
         return 1
     }
-    let entries = read_index(options.destination, options.set_name, options.when)?
+    let index = read_index(options.destination, options.set_name, options.when)?
+    if options.verbose {
+        std.sys.Stdio.write_out("SOURCE ${index.source_root}\n")?
+    }
     let ok_count: u64 = 0
     let bad_count: u64 = 0
-    for entry in entries {
+    for entry in index.entries {
         if entry.kind != "F" {
             continue
         }
         let checked_blob = check_blob(options.destination, entry)?
         if checked_blob is .Good(bytes) {
+            if options.verbose {
+                std.sys.Stdio.write_out("OK ${entry.hash} ${entry.variant} ${entry.size} ${entry.path}\n")?
+            }
             ok_count += 1
             continue
         }

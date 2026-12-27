@@ -27,7 +27,7 @@ blood run -- restore /tmp/ddb-dest --output /tmp/ddb-out
 Options: `--set-name NAME` (default `default`), `--when current|STAMP`
 (restore/verify), `--exclude PATTERN` / `--include PATTERN` (repeatable,
 interleaved in argument order), `--deep-scan`, `--verbose` and
-`--terse` (backup only).
+`--terse` (backup only; `--verbose` also works on verify/restore, below).
 
 Include/exclude patterns follow Node's `filter.js`: rules are
 evaluated in order, the last matching rule wins, and anything
@@ -91,6 +91,12 @@ was newly stored, in the same format, and is overridden by
 `--verbose`. The periodic progress line is suppressed under both,
 since verbose already lists everything and terse means minimal
 output; the start line (stderr) is suppressed under `--terse` only.
+
+`verify --verbose` lists each file checked on stdout, as Node does:
+a `SOURCE <root>` line, then `OK <hash> <variant> <size> <path>` per
+file (problems print `MISSING`/`CORRUPT` in the same shape, on stderr,
+and verify still exits non-zero). `restore --verbose` prints each
+directory and file path as it is restored, also as Node does.
 
 Backup prints a start line and a progress line about once a second
 (files/folders/bytes/stored/skipped) to stderr, and writes

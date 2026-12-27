@@ -170,9 +170,11 @@ class Implementation:
                      "--set-name", set_name] + list(extra)
         return self.run_expect_success(arguments, "backup")
 
-    def verify(self, destination, set_name="default", when="current"):
+    def verify(self, destination, set_name="default", when="current",
+               extra=()):
         return self.run(["verify", destination,
-                         "--set-name", set_name, "--when", when])
+                         "--set-name", set_name, "--when", when]
+                        + list(extra))
 
     def verify_expect_clean(self, destination, set_name="default", when="current"):
         completed = self.verify(destination, set_name, when)
@@ -184,9 +186,10 @@ class Implementation:
               % (self.name, completed.stdout, completed.stderr))
         return completed
 
-    def restore(self, destination, output, set_name="default", when="current"):
+    def restore(self, destination, output, set_name="default", when="current",
+                extra=()):
         arguments = ["restore", destination, "--output", output,
-                     "--set-name", set_name, "--when", when]
+                     "--set-name", set_name, "--when", when] + list(extra)
         return self.run_expect_success(arguments, "restore")
 
 
@@ -420,6 +423,42 @@ def case_verbose_indicators(context, impl):
     check(any(line.startswith("a+ ") and line.endswith("new.txt")
               for line in third_lines),
           "new file (%s) lacks 'a+ ...new.txt':\n%s" % (impl.name, third.stdout))
+
+
+def case_verify_restore_verbose(context, impl):
+    case_dir = context.fresh_dir("verify-verbose-" + impl.name)
+    source = case_dir / "source"
+    write_file(source / "a.txt", "alpha\n")
+    write_file(source / "sub" / "b.txt", "beta\n")
+    destination = case_dir / "destination"
+    impl.backup(destination, source)
+
+    verified = impl.verify(destination, extra=["--verbose"])
+    check(verified.returncode == 0,
+          "verbose verify (%s) exited %d:\n%s\n%s"
+          % (impl.name, verified.returncode,
+             verified.stdout, verified.stderr))
+    check(any(line.startswith("SOURCE ") and line.endswith("source")
+              for line in verified.stdout.splitlines()),
+          "verbose verify (%s) lacks 'SOURCE ...source':\n%s"
+          % (impl.name, verified.stdout))
+    ok_lines = [line for line in verified.stdout.splitlines()
+                if line.startswith("OK ")]
+    check(len(ok_lines) == 2
+          and any(line.endswith(" a.txt") for line in ok_lines)
+          and any(line.endswith("sub/b.txt") or line.endswith("sub\\b.txt")
+                  for line in ok_lines),
+          "verbose verify (%s) lacks OK lines for both files:\n%s"
+          % (impl.name, verified.stdout))
+
+    output = case_dir / "output"
+    restored = impl.restore(destination, output, extra=["--verbose"])
+    restored_lines = restored.stdout.splitlines()
+    check(any(line.endswith("a.txt") for line in restored_lines)
+          and any(line.endswith("b.txt") for line in restored_lines),
+          "verbose restore (%s) lacks restored paths:\n%s"
+          % (impl.name, restored.stdout))
+    check_trees_match(source, output, "verbose restore")
 
 
 def indicator_lines(stdout):
@@ -692,6 +731,7 @@ CASES = [
     ("exclude bare name root only, **/name any depth", "single",
      case_exclude_bare_name_root_only),
     ("verbose indicators", "single", case_verbose_indicators),
+    ("verify/restore verbose", "single", case_verify_restore_verbose),
     ("modified/added/removed between backups", "single",
      case_modified_and_removed_between_backups),
     ("multiple sets and instances", "single", case_multiple_sets_and_instances),
