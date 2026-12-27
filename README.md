@@ -7,7 +7,7 @@ with the **hash-v5** store format. Phase 1 is the sync local core only:
 
 > Blood is early pre-alpha and its crypto/TLS are unaudited. This is a
 > learning project — do not point it at backups you cannot afford to lose
-> until the golden test against Node ddb (below) has been run.
+> until it has more mileage, golden test (below) notwithstanding.
 
 ## Try it (macOS)
 
@@ -138,10 +138,23 @@ Evidence: `lib/hash-filesystem-v5.js`, `lib/backup-log.js`,
   hash matches `sha256sum`.
 - Corrupt blob: `verify` prints `CORRUPT ...` and exits 1.
 
-**Not run:** the true golden test (Node ddb creates a store, Blood reads
-it, and vice versa). The cloned Node repo was flagged by an execution-risk
-check in this environment, so it was read as text only and never executed.
-That test still needs running — on a Mac it is two commands each way.
+**Golden test run 2026-12-27:** the cross-implementation suite in
+`tests-cross/` (see its README) ran Node ddb and Blood ddb against
+each other on Muse's VM. It immediately found a real bug — Node
+writes the directory's stat size in `D` index lines and Blood's
+parser rejected non-zero directory sizes, so Blood could not read a
+Node store. Fixed, with a unit test. Result after the fix: 32
+passed, 3 expected failures (known Node divergences: bare-name
+excludes anchored at root, no self-heal of missing/truncated
+blobs), 0 failed — including Node store → Blood verify/restore and
+Blood store → Node verify/restore, basic and large files.
+
+Run it yourself:
+
+```sh
+blood build -o ddb
+python3 tests-cross/run_cross_tests.py --blood ./ddb --node "node /path/to/ddb/ddb.js"
+```
 
 ## Known gaps vs Node ddb
 

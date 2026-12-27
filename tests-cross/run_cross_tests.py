@@ -1,0 +1,837 @@
+#!/usr/bin/env python3
+"""Cross-implementation test suite for ddb (Node version and Blood version).
+
+Runs backup / restore / verify / comparison scenarios against each
+implementation on its own, and -- the point of the suite -- across them:
+a store written by one must verify and restore with the other, because
+both speak the hash-v5 store format.
+
+Usage examples:
+
+    # Blood only
+    python3 run_cross_tests.py --blood ./ddb
+
+    # Node only (ddb.js needs its npm dependencies installed)
+    python3 run_cross_tests.py --node "node /path/to/ddb/ddb.js"
+
+    # Both, including the golden cross-compatibility cases
+    python3 run_cross_tests.py --blood ./ddb --node "node /path/to/ddb/ddb.js"
+
+    # Windows
+    py run_cross_tests.py --blood .\\ddb.exe --node "node C:\\dev\\ddb\\ddb.js"
+
+Options:
+    --blood CMD   command that runs the Blood ddb binary
+    --node CMD    command that runs the Node ddb (e.g. "node .../ddb.js")
+    --keep        keep the temporary working directory for inspection
+    --only TEXT   only run cases whose name contains TEXT
+    --list        list case names and exit
+
+Exit code is 0 when every case passed (expected failures and skips do
+not count), 1 otherwise. No third-party dependencies; tree comparison
+(file lists, sizes, SHA-256 hashes) is done in this script, so it works
+the same on Windows, macOS and Linux.
+"""
+
+import argparse
+import gzip
+import hashlib
+import json
+import os
+import random
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+
+# --------------------------------------------------------------------------
+# Small helpers
+# --------------------------------------------------------------------------
+
+class CaseFailure(Exception):
+    """Raised by a case when an expectation is not met."""
+
+
+def check(condition, message):
+    if not condition:
+        raise CaseFailure(message)
+    return True
+
+
+def write_file(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(content, str):
+        content = content.encode("utf-8")
+    path.write_bytes(content)
+    return path
+
+
+def tree_snapshot(root):
+    """Map of relative path -> (size, sha256) for files, plus dir set."""
+    files = {}
+    directories = set()
+    for current, dir_names, file_names in os.walk(root):
+        for dir_name in dir_names:
+            directories.add(str((Path(current) / dir_name).relative_to(root)))
+        for file_name in file_names:
+            file_path = Path(current) / file_name
+            relative = str(file_path.relative_to(root))
+            digest = hashlib.sha256(file_path.read_bytes()).hexdigest()
+            files[relative] = (file_path.stat().st_size, digest)
+    return files, directories
+
+
+def check_trees_match(expected_root, actual_root, what):
+    expected_files, expected_dirs = tree_snapshot(expected_root)
+    actual_files, actual_dirs = tree_snapshot(actual_root)
+    if actual_files != expected_files:
+        missing = sorted(set(expected_files) - set(actual_files))
+        extra = sorted(set(actual_files) - set(expected_files))
+        changed = sorted(path for path in set(expected_files) & set(actual_files)
+                         if expected_files[path] != actual_files[path])
+        raise CaseFailure(
+            "%s: file trees differ (expected %d files, actual %d)\n"
+            "  missing: %s\n  extra: %s\n  changed: %s"
+            % (what, len(expected_files), len(actual_files),
+               missing[:10], extra[:10], changed[:10]))
+    missing_dirs = expected_dirs - actual_dirs
+    check(not missing_dirs,
+          "%s: directories missing after restore: %s" % (what, sorted(missing_dirs)))
+
+
+def blob_files(destination):
+    files_db = Path(destination) / "files.db"
+    if not files_db.is_dir():
+        return []
+    return sorted(p for p in files_db.rglob("*") if p.is_file())
+
+
+def read_index_entries(destination, set_name="default", when="current"):
+    """Parse a V2 index the way a human with grep would: split fields,
+    JSON-decode the quoted path at the end."""
+    index_path = Path(destination) / "backups" / ("%s.%s" % (set_name, when))
+    check(index_path.is_file(), "index not found: %s" % index_path)
+    entries = []
+    for line in index_path.read_text(encoding="utf-8").splitlines():
+        if not line.startswith(("F ", "D ")):
+            continue
+        fields = line.split(" ", 8)
+        check(len(fields) == 9, "unparseable index line: %r" % line)
+        kind, owner_mode, ctime, mtime, dash, size, hash_hex, variant, quoted = fields
+        entries.append({
+            "kind": kind,
+            "size": int(size),
+            "hash": hash_hex,
+            "variant": int(variant),
+            "path": json.loads(quoted),
+        })
+    return entries
+
+
+def blob_path_for(destination, entry):
+    hash_hex = entry["hash"]
+    return (Path(destination) / "files.db" / hash_hex[0:2] / hash_hex[2:4]
+            / ("%s.%d" % (hash_hex[4:], entry["size"])))
+
+
+# --------------------------------------------------------------------------
+# One implementation under test
+# --------------------------------------------------------------------------
+
+class Implementation:
+    def __init__(self, name, command_text):
+        self.name = name
+        # posix=False on Windows keeps backslash paths intact.
+        self.command = shlex.split(command_text, posix=(os.name != "nt"))
+        self.command = [part.strip('"') for part in self.command]
+
+    def run(self, arguments, timeout=300):
+        completed = subprocess.run(
+            self.command + [str(argument) for argument in arguments],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, timeout=timeout)
+        return completed
+
+    def run_expect_success(self, arguments, what):
+        completed = self.run(arguments)
+        check(completed.returncode == 0,
+              "%s (%s) exited %d\nstdout:\n%s\nstderr:\n%s"
+              % (what, self.name, completed.returncode,
+                 completed.stdout, completed.stderr))
+        return completed
+
+    def backup(self, destination, source, set_name="default", extra=()):
+        arguments = ["backup", destination, "--source", source,
+                     "--set-name", set_name] + list(extra)
+        return self.run_expect_success(arguments, "backup")
+
+    def verify(self, destination, set_name="default", when="current"):
+        return self.run(["verify", destination,
+                         "--set-name", set_name, "--when", when])
+
+    def verify_expect_clean(self, destination, set_name="default", when="current"):
+        completed = self.verify(destination, set_name, when)
+        check(completed.returncode == 0,
+              "verify (%s) exited %d\nstdout:\n%s\nstderr:\n%s"
+              % (self.name, completed.returncode, completed.stdout, completed.stderr))
+        check(not verify_reported_problem(completed),
+              "verify (%s) reported a problem on a clean store:\n%s\n%s"
+              % (self.name, completed.stdout, completed.stderr))
+        return completed
+
+    def restore(self, destination, output, set_name="default", when="current"):
+        arguments = ["restore", destination, "--output", output,
+                     "--set-name", set_name, "--when", when]
+        return self.run_expect_success(arguments, "restore")
+
+
+def verify_reported_problem(completed):
+    """True when verify detected damage, however the implementation
+    reports it. Blood exits non-zero; Node prints Damaged/Missing
+    counts but still exits 0 (observed 2026-12-27)."""
+    if completed.returncode != 0:
+        return True
+    output = completed.stdout + completed.stderr
+    if re.search(r"^(ERROR|MISSING|CORRUPT) ", output, re.MULTILINE):
+        return True
+    for label in ("Damaged", "Missing"):
+        match = re.search(label + r"\s+(\d+)", output)
+        if match and int(match.group(1)) > 0:
+            return True
+    return False
+
+
+# --------------------------------------------------------------------------
+# Fixtures
+# --------------------------------------------------------------------------
+
+def make_basic_source(root):
+    """A small tree exercising the everyday shapes."""
+    write_file(root / "notes.txt", "hello backup\n")
+    write_file(root / "sub" / "nested.txt", "nested content\n")
+    write_file(root / "sub" / "deeper" / "deep.txt", "deep\n")
+    write_file(root / "empty.txt", "")
+    (root / "empty-dir").mkdir(parents=True, exist_ok=True)
+    write_file(root / "dir with spaces" / "file with spaces.txt", "spaces\n")
+    write_file(root / "ünïcode-文件.txt", "unicode name\n")
+    return root
+
+
+def make_large_source(root):
+    """A few MB: incompressible random data and very compressible data."""
+    random_bytes = random.Random(20261227).randbytes(3 * 1024 * 1024)
+    write_file(root / "random.bin", random_bytes)
+    write_file(root / "compressible.txt", "ddb deduplicates. " * 200000)
+    write_file(root / "small.txt", "small\n")
+    return root
+
+
+# --------------------------------------------------------------------------
+# Cases. Each takes (context, implementation) or (context, writer, reader)
+# for cross cases, and raises CaseFailure on a failed expectation.
+# --------------------------------------------------------------------------
+
+class Context:
+    def __init__(self, work_root):
+        self.work_root = work_root
+        self.case_number = 0
+
+    def fresh_dir(self, label):
+        self.case_number += 1
+        path = self.work_root / ("%03d-%s" % (self.case_number, label))
+        path.mkdir(parents=True)
+        return path
+
+
+def case_basic_backup_verify_restore(context, impl):
+    case_dir = context.fresh_dir("basic-" + impl.name)
+    source = make_basic_source(case_dir / "source")
+    destination = case_dir / "destination"
+    restored = case_dir / "restored"
+    impl.backup(destination, source)
+    impl.verify_expect_clean(destination)
+    impl.restore(destination, restored)
+    check_trees_match(source, restored, "basic restore (%s)" % impl.name)
+
+
+def case_cross_backup_verify_restore(context, writer, reader):
+    """The golden test: one implementation writes the store, the other
+    verifies and restores it."""
+    case_dir = context.fresh_dir("cross-%s-to-%s" % (writer.name, reader.name))
+    source = make_basic_source(case_dir / "source")
+    destination = case_dir / "destination"
+    restored = case_dir / "restored"
+    writer.backup(destination, source)
+    reader.verify_expect_clean(destination)
+    reader.restore(destination, restored)
+    check_trees_match(source, restored,
+                      "cross restore %s -> %s" % (writer.name, reader.name))
+    # And the writer must still be happy with its own store afterwards.
+    writer.verify_expect_clean(destination)
+
+
+def case_large_files(context, impl):
+    case_dir = context.fresh_dir("large-" + impl.name)
+    source = make_large_source(case_dir / "source")
+    destination = case_dir / "destination"
+    restored = case_dir / "restored"
+    impl.backup(destination, source)
+    impl.verify_expect_clean(destination)
+    impl.restore(destination, restored)
+    check_trees_match(source, restored, "large restore (%s)" % impl.name)
+
+
+def case_cross_large_files(context, writer, reader):
+    case_dir = context.fresh_dir("cross-large-%s-to-%s" % (writer.name, reader.name))
+    source = make_large_source(case_dir / "source")
+    destination = case_dir / "destination"
+    restored = case_dir / "restored"
+    writer.backup(destination, source)
+    reader.verify_expect_clean(destination)
+    reader.restore(destination, restored)
+    check_trees_match(source, restored,
+                      "cross large restore %s -> %s" % (writer.name, reader.name))
+
+
+def case_dedup_and_second_backup_stores_nothing(context, impl):
+    case_dir = context.fresh_dir("dedup-" + impl.name)
+    source = case_dir / "source"
+    write_file(source / "one.txt", "same content\n")
+    write_file(source / "two.txt", "same content\n")
+    write_file(source / "sub" / "three.txt", "same content\n")
+    write_file(source / "different.txt", "different\n")
+    destination = case_dir / "destination"
+    impl.backup(destination, source)
+    blobs_after_first = blob_files(destination)
+    check(len(blobs_after_first) == 2,
+          "expected 2 blobs for 4 files (3 identical), found %d"
+          % len(blobs_after_first))
+    time.sleep(0.05)
+    impl.backup(destination, source)
+    blobs_after_second = blob_files(destination)
+    check(blobs_after_second == blobs_after_first,
+          "second backup stored new blobs: %s"
+          % [str(p) for p in blobs_after_second if p not in blobs_after_first])
+    restored = case_dir / "restored"
+    impl.restore(destination, restored)
+    check_trees_match(source, restored, "dedup restore (%s)" % impl.name)
+
+
+def case_excludes_and_include_override(context, impl):
+    case_dir = context.fresh_dir("excludes-" + impl.name)
+    source = case_dir / "source"
+    write_file(source / "real.txt", "keep me\n")
+    write_file(source / "top.log", "log\n")
+    write_file(source / "sub" / "deep.log", "log\n")
+    write_file(source / "keep.log", "rescued by include\n")
+    write_file(source / ".git" / "config", "root git\n")
+    destination = case_dir / "destination"
+    impl.backup(destination, source, extra=[
+        "--exclude", ".git",
+        "--exclude", "**/*.log",
+        "--include", "keep.log",
+    ])
+    restored = case_dir / "restored"
+    impl.restore(destination, restored)
+    restored_files, _ = tree_snapshot(restored)
+    check(sorted(restored_files) == ["keep.log", "real.txt"],
+          "exclude/include restore (%s) has %s, expected keep.log + real.txt"
+          % (impl.name, sorted(restored_files)))
+
+
+def case_exclude_bare_name_any_depth(context, impl):
+    """Manual says a bare name matches at any depth. Blood does; Node's
+    filter.js anchors it at the root, so nested .git is backed up --
+    a known divergence, reported as expected-failure for Node."""
+    case_dir = context.fresh_dir("exclude-nested-" + impl.name)
+    source = case_dir / "source"
+    write_file(source / "repo" / ".git" / "config", "nested git\n")
+    write_file(source / "repo" / "code.txt", "code\n")
+    destination = case_dir / "destination"
+    impl.backup(destination, source, extra=["--exclude", ".git"])
+    entries = read_index_entries(destination)
+    backed_up_paths = [entry["path"] for entry in entries if entry["kind"] == "F"]
+    check("repo/code.txt" in backed_up_paths,
+          "repo/code.txt missing from index (%s): %s" % (impl.name, backed_up_paths))
+    check(not any(".git" in path for path in backed_up_paths),
+          "nested .git was backed up (%s): %s" % (impl.name, backed_up_paths))
+
+
+def case_verbose_indicators(context, impl):
+    case_dir = context.fresh_dir("verbose-" + impl.name)
+    source = case_dir / "source"
+    write_file(source / "a.txt", "alpha\n")
+    write_file(source / "copy-of-a.txt", "alpha\n")
+    destination = case_dir / "destination"
+
+    first = impl.backup(destination, source, extra=["--verbose"])
+    first_lines = indicator_lines(first.stdout)
+    check(any(line.startswith("a+ ") and line.endswith("a.txt")
+              for line in first_lines),
+          "first verbose backup (%s) lacks 'a+ ...a.txt':\n%s"
+          % (impl.name, first.stdout))
+    check(any(line.startswith("a= ") and line.endswith("copy-of-a.txt")
+              for line in first_lines),
+          "first verbose backup (%s) lacks 'a= ...copy-of-a.txt':\n%s"
+          % (impl.name, first.stdout))
+
+    time.sleep(0.05)
+    second = impl.backup(destination, source, extra=["--verbose"])
+    second_lines = indicator_lines(second.stdout)
+    check(second_lines and all(line.startswith("--") or line.startswith("a-")
+                               for line in second_lines),
+          "unchanged second backup (%s) should list only -- lines:\n%s"
+          % (impl.name, second.stdout))
+    check(not any(line[1:2] == "+" for line in second_lines),
+          "unchanged second backup (%s) stored something:\n%s"
+          % (impl.name, second.stdout))
+
+    write_file(source / "a.txt", "alpha, edited and longer\n")
+    write_file(source / "new.txt", "brand new\n")
+    time.sleep(0.05)
+    third = impl.backup(destination, source, extra=["--verbose"])
+    third_lines = indicator_lines(third.stdout)
+    check(any(line.startswith("u+ ") and line.endswith("a.txt")
+              for line in third_lines),
+          "edited file (%s) lacks 'u+ ...a.txt':\n%s" % (impl.name, third.stdout))
+    check(any(line.startswith("a+ ") and line.endswith("new.txt")
+              for line in third_lines),
+          "new file (%s) lacks 'a+ ...new.txt':\n%s" % (impl.name, third.stdout))
+
+
+def indicator_lines(stdout):
+    lines = []
+    for line in stdout.splitlines():
+        if len(line) > 3 and line[0] in "au-c" and line[1] in "+=-" and line[2] == " ":
+            lines.append(line)
+    return lines
+
+
+def case_modified_and_removed_between_backups(context, impl):
+    case_dir = context.fresh_dir("modified-" + impl.name)
+    source = case_dir / "source"
+    write_file(source / "stays.txt", "stays\n")
+    write_file(source / "changes.txt", "version one\n")
+    write_file(source / "removed.txt", "gone soon\n")
+    destination = case_dir / "destination"
+    impl.backup(destination, source)
+
+    write_file(source / "changes.txt", "version two, different size\n")
+    (source / "removed.txt").unlink()
+    write_file(source / "added.txt", "added later\n")
+    time.sleep(0.05)
+    impl.backup(destination, source)
+    impl.verify_expect_clean(destination)
+
+    restored = case_dir / "restored"
+    impl.restore(destination, restored)
+    check_trees_match(source, restored, "modified restore (%s)" % impl.name)
+    check(not (restored / "removed.txt").exists(),
+          "removed.txt came back in restore (%s)" % impl.name)
+
+
+def case_multiple_sets_and_instances(context, impl):
+    case_dir = context.fresh_dir("sets-" + impl.name)
+    source = case_dir / "source"
+    write_file(source / "file.txt", "first version\n")
+    destination = case_dir / "destination"
+    impl.backup(destination, source, set_name="alpha")
+    first_stamps = instance_stamps(destination, "alpha")
+    check(len(first_stamps) == 1, "expected 1 alpha instance, got %s" % first_stamps)
+
+    write_file(source / "file.txt", "second version, longer\n")
+    time.sleep(0.05)
+    impl.backup(destination, source, set_name="alpha")
+    write_file(source / "other.txt", "beta only\n")
+    impl.backup(destination, source, set_name="beta")
+
+    impl.verify_expect_clean(destination, set_name="alpha")
+    impl.verify_expect_clean(destination, set_name="beta")
+
+    restored_first = case_dir / "restored-first"
+    impl.restore(destination, restored_first,
+                 set_name="alpha", when=first_stamps[0])
+    check((restored_first / "file.txt").read_text() == "first version\n",
+          "restore --when %s (%s) gave wrong content" % (first_stamps[0], impl.name))
+    check(not (restored_first / "other.txt").exists(),
+          "beta file leaked into alpha restore (%s)" % impl.name)
+
+    restored_beta = case_dir / "restored-beta"
+    impl.restore(destination, restored_beta, set_name="beta")
+    check((restored_beta / "other.txt").exists(),
+          "beta restore (%s) missing other.txt" % impl.name)
+
+
+def instance_stamps(destination, set_name):
+    backups_dir = Path(destination) / "backups"
+    stamps = []
+    for index_file in sorted(backups_dir.iterdir()):
+        prefix = set_name + "."
+        if not index_file.name.startswith(prefix):
+            continue
+        stamp = index_file.name[len(prefix):]
+        if stamp not in ("current", "running"):
+            stamps.append(stamp)
+    return stamps
+
+
+def case_corrupt_blob_detected(context, impl):
+    case_dir = context.fresh_dir("corrupt-" + impl.name)
+    source = make_basic_source(case_dir / "source")
+    destination = case_dir / "destination"
+    impl.backup(destination, source)
+    impl.verify_expect_clean(destination)
+
+    victim = blob_files(destination)[0]
+    corrupted = bytearray(victim.read_bytes())
+    corrupted[len(corrupted) // 2] ^= 0xFF
+    victim.write_bytes(bytes(corrupted))
+
+    completed = impl.verify(destination)
+    check(verify_reported_problem(completed),
+          "verify (%s) did not detect corrupt blob %s (exit %d):\n%s\n%s"
+          % (impl.name, victim, completed.returncode,
+             completed.stdout, completed.stderr))
+
+
+def case_missing_blob_detected(context, impl):
+    case_dir = context.fresh_dir("missing-" + impl.name)
+    source = make_basic_source(case_dir / "source")
+    destination = case_dir / "destination"
+    impl.backup(destination, source)
+    blob_files(destination)[0].unlink()
+    completed = impl.verify(destination)
+    check(verify_reported_problem(completed),
+          "verify (%s) did not detect missing blob (exit %d):\n%s\n%s"
+          % (impl.name, completed.returncode, completed.stdout, completed.stderr))
+
+
+def case_rerun_self_heals_missing_blob(context, impl):
+    """Delete a blob, back up again: the store must heal itself."""
+    case_dir = context.fresh_dir("self-heal-" + impl.name)
+    source = make_basic_source(case_dir / "source")
+    destination = case_dir / "destination"
+    impl.backup(destination, source)
+    blob_files(destination)[0].unlink()
+    check(verify_reported_problem(impl.verify(destination)),
+          "setup: verify should notice the missing blob (%s)" % impl.name)
+    time.sleep(0.05)
+    impl.backup(destination, source)
+    impl.verify_expect_clean(destination)
+    restored = case_dir / "restored"
+    impl.restore(destination, restored)
+    check_trees_match(source, restored, "self-healed restore (%s)" % impl.name)
+
+
+def case_rerun_self_heals_truncated_blob(context, impl):
+    """Simulate a backup killed while writing a blob: truncate one,
+    back up again, and the store must heal itself."""
+    case_dir = context.fresh_dir("truncated-blob-" + impl.name)
+    source = make_basic_source(case_dir / "source")
+    destination = case_dir / "destination"
+    impl.backup(destination, source)
+    victim = max(blob_files(destination), key=lambda path: path.stat().st_size)
+    original_blob = victim.read_bytes()
+    victim.write_bytes(original_blob[:max(1, len(original_blob) // 3)])
+    check(verify_reported_problem(impl.verify(destination)),
+          "setup: verify should notice the truncated blob (%s)" % impl.name)
+    time.sleep(0.05)
+    impl.backup(destination, source)
+    impl.verify_expect_clean(destination)
+    restored = case_dir / "restored"
+    impl.restore(destination, restored)
+    check_trees_match(source, restored, "truncated-blob healed restore (%s)" % impl.name)
+
+
+def case_abort_then_rerun(context, impl):
+    """Kill a backup mid-flight (if it runs long enough), then rerun:
+    the rerun must complete and verify/restore cleanly."""
+    case_dir = context.fresh_dir("abort-" + impl.name)
+    source = case_dir / "source"
+    for index in range(400):
+        write_file(source / ("dir%02d" % (index % 20)) / ("file%03d.bin" % index),
+                   random.Random(index).randbytes(64 * 1024))
+    destination = case_dir / "destination"
+
+    process = subprocess.Popen(
+        impl.command + ["backup", str(destination), "--source", str(source),
+                        "--set-name", "default"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(0.3)
+    killed_mid_backup = process.poll() is None
+    if killed_mid_backup:
+        process.kill()
+    process.wait(timeout=60)
+
+    impl.backup(destination, source)
+    impl.verify_expect_clean(destination)
+    restored = case_dir / "restored"
+    impl.restore(destination, restored)
+    check_trees_match(source, restored,
+                      "abort-then-rerun restore (%s, killed=%s)"
+                      % (impl.name, killed_mid_backup))
+
+
+def case_merge_destinations(context, first_impl, second_impl):
+    """Merge two stores by copying files.db and backups, then verify
+    and restore both sets. With two implementations, each writes one
+    store and reads the merged result."""
+    case_dir = context.fresh_dir("merge")
+    source_alpha = case_dir / "source-alpha"
+    write_file(source_alpha / "alpha.txt", "alpha content\n")
+    source_beta = case_dir / "source-beta"
+    write_file(source_beta / "beta.txt", "beta content\n")
+    write_file(source_beta / "shared.txt", "alpha content\n")
+
+    destination_one = case_dir / "destination-one"
+    destination_two = case_dir / "destination-two"
+    first_impl.backup(destination_one, source_alpha, set_name="alpha")
+    second_impl.backup(destination_two, source_beta, set_name="beta")
+
+    # The merge itself: plain file copying, no ddb involved.
+    shutil.copytree(destination_two / "files.db", destination_one / "files.db",
+                    dirs_exist_ok=True)
+    shutil.copytree(destination_two / "backups", destination_one / "backups",
+                    dirs_exist_ok=True)
+
+    for impl in {first_impl.name: first_impl, second_impl.name: second_impl}.values():
+        impl.verify_expect_clean(destination_one, set_name="alpha")
+        impl.verify_expect_clean(destination_one, set_name="beta")
+        restored_alpha = case_dir / ("restored-alpha-" + impl.name)
+        impl.restore(destination_one, restored_alpha, set_name="alpha")
+        check_trees_match(source_alpha, restored_alpha,
+                          "merged alpha restore (%s)" % impl.name)
+        restored_beta = case_dir / ("restored-beta-" + impl.name)
+        impl.restore(destination_one, restored_beta, set_name="beta")
+        check_trees_match(source_beta, restored_beta,
+                          "merged beta restore (%s)" % impl.name)
+
+
+def case_hand_restore_blob_with_gzip(context, impl):
+    """No ddb needed: find a file in the index, gunzip its blob."""
+    case_dir = context.fresh_dir("hand-restore-" + impl.name)
+    source = case_dir / "source"
+    write_file(source / "precious.txt", "restore me by hand\n")
+    write_file(source / "other.txt", "other\n")
+    destination = case_dir / "destination"
+    impl.backup(destination, source)
+
+    entries = read_index_entries(destination)
+    precious = [entry for entry in entries if entry["path"] == "precious.txt"]
+    check(len(precious) == 1, "precious.txt not in index (%s)" % impl.name)
+    blob = blob_path_for(destination, precious[0])
+    check(blob.is_file(), "blob for precious.txt missing: %s" % blob)
+    decompressed = gzip.decompress(blob.read_bytes())
+    check(decompressed == b"restore me by hand\n",
+          "hand-restored blob content mismatch (%s): %r" % (impl.name, decompressed))
+    check(hashlib.sha256(decompressed).hexdigest() == precious[0]["hash"],
+          "index hash does not match blob content (%s)" % impl.name)
+
+
+def case_index_is_human_readable(context, impl):
+    """The index is plain text: header, SOURCE line, grep-able entries,
+    STATUS line. Config names the format."""
+    case_dir = context.fresh_dir("readable-" + impl.name)
+    source = make_basic_source(case_dir / "source")
+    destination = case_dir / "destination"
+    impl.backup(destination, source)
+
+    config = json.loads((destination / "config.json").read_text(encoding="utf-8"))
+    check(config.get("fstype") == "hash-v5",
+          "config.json fstype is %r (%s)" % (config.get("fstype"), impl.name))
+
+    index_text = (destination / "backups" / "default.current").read_text(
+        encoding="utf-8")
+    lines = index_text.splitlines()
+    check(lines[0].startswith("V2 "), "index header missing (%s): %r"
+          % (impl.name, lines[0]))
+    check(any(line.startswith("SOURCE ") for line in lines),
+          "SOURCE line missing (%s)" % impl.name)
+    check(any('"notes.txt"' in line for line in lines),
+          "notes.txt not grep-able in index (%s)" % impl.name)
+    check(any(line.startswith("V2 STATUS OK ") for line in lines),
+          "STATUS line missing (%s)" % impl.name)
+
+
+# --------------------------------------------------------------------------
+# Case registry and runner
+# --------------------------------------------------------------------------
+
+# (name, kind, function) -- kind "single" runs once per implementation,
+# "cross" runs writer->reader in both directions, "pair" runs once with
+# both implementations (or twice with the same one if only one is given).
+CASES = [
+    ("basic backup/verify/restore", "single", case_basic_backup_verify_restore),
+    ("large files", "single", case_large_files),
+    ("dedup + second backup stores nothing", "single",
+     case_dedup_and_second_backup_stores_nothing),
+    ("excludes + include override", "single", case_excludes_and_include_override),
+    ("exclude bare name at any depth", "single", case_exclude_bare_name_any_depth),
+    ("verbose indicators", "single", case_verbose_indicators),
+    ("modified/added/removed between backups", "single",
+     case_modified_and_removed_between_backups),
+    ("multiple sets and instances", "single", case_multiple_sets_and_instances),
+    ("corrupt blob detected", "single", case_corrupt_blob_detected),
+    ("missing blob detected", "single", case_missing_blob_detected),
+    ("rerun self-heals missing blob", "single", case_rerun_self_heals_missing_blob),
+    ("rerun self-heals truncated blob", "single",
+     case_rerun_self_heals_truncated_blob),
+    ("abort then rerun", "single", case_abort_then_rerun),
+    ("hand-restore blob with gzip", "single", case_hand_restore_blob_with_gzip),
+    ("index is human readable", "single", case_index_is_human_readable),
+    ("GOLDEN cross backup/verify/restore", "cross",
+     case_cross_backup_verify_restore),
+    ("GOLDEN cross large files", "cross", case_cross_large_files),
+    ("merge destinations by copying", "pair", case_merge_destinations),
+]
+
+# Cases where an implementation is known to diverge from the manual /
+# expected behaviour. A failure there is reported as XFAIL (expected),
+# and a pass as XPASS so the divergence notice can be removed.
+KNOWN_DIVERGENCES = {
+    ("exclude bare name at any depth", "node"):
+        "Node filter.js anchors bare names at the source root, "
+        "so nested .git is backed up despite the manual",
+    ("rerun self-heals missing blob", "node"):
+        "Node's unchanged-file shortcut trusts the previous index and "
+        "never checks the blob exists, so a deleted blob is not "
+        "rewritten on rerun. Blood rehashes and verifies every blob",
+    ("rerun self-heals truncated blob", "node"):
+        "a truncated blob (as left by a killed backup) makes Node fail "
+        "that file (Z_BUF_ERROR) on every rerun instead of rewriting "
+        "the blob, dropping it from the index -- verify then passes "
+        "and restore is silently incomplete. Blood rewrites the "
+        "corrupt blob and heals",
+    ("abort then rerun", "node"):
+        "same truncated-blob flaw as above, but timing-dependent: "
+        "only when the kill lands mid-blob-write. XPASS means the "
+        "kill landed somewhere harmless this run",
+}
+
+
+def build_runs(implementations, only_text):
+    """Expand the registry into concrete (label, callable, divergence) runs."""
+    runs = []
+    for case_name, kind, function in CASES:
+        if only_text and only_text.lower() not in case_name.lower():
+            continue
+        if kind == "single":
+            for impl in implementations:
+                label = "%s [%s]" % (case_name, impl.name)
+                divergence = KNOWN_DIVERGENCES.get((case_name, impl.name))
+                runs.append((label, lambda ctx, f=function, i=impl: f(ctx, i),
+                             divergence))
+        if kind == "cross":
+            if len(implementations) < 2:
+                runs.append(("%s [needs both implementations]" % case_name,
+                             None, None))
+                continue
+            for writer in implementations:
+                for reader in implementations:
+                    if writer is reader:
+                        continue
+                    label = "%s [%s -> %s]" % (case_name, writer.name, reader.name)
+                    runs.append((label,
+                                 lambda ctx, f=function, w=writer, r=reader: f(ctx, w, r),
+                                 None))
+        if kind == "pair":
+            first = implementations[0]
+            second = implementations[-1]
+            label = "%s [%s + %s]" % (case_name, first.name, second.name)
+            runs.append((label,
+                         lambda ctx, f=function, a=first, b=second: f(ctx, a, b),
+                         None))
+    return runs
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Cross-implementation test suite for ddb (Node + Blood).")
+    parser.add_argument("--blood", metavar="CMD",
+                        help='command running the Blood ddb, e.g. ./ddb')
+    parser.add_argument("--node", metavar="CMD",
+                        help='command running Node ddb, e.g. "node /path/ddb.js"')
+    parser.add_argument("--keep", action="store_true",
+                        help="keep the temporary working directory")
+    parser.add_argument("--only", metavar="TEXT",
+                        help="only run cases whose name contains TEXT")
+    parser.add_argument("--list", action="store_true",
+                        help="list case names and exit")
+    arguments = parser.parse_args(argv)
+
+    if arguments.list:
+        for case_name, kind, _function in CASES:
+            print("%-45s %s" % (case_name, kind))
+        return 0
+
+    implementations = []
+    if arguments.blood:
+        implementations.append(Implementation("blood", arguments.blood))
+    if arguments.node:
+        implementations.append(Implementation("node", arguments.node))
+    if not implementations:
+        parser.error("give at least one of --blood or --node "
+                     "(both, for the golden cross cases)")
+
+    work_root = Path(tempfile.mkdtemp(prefix="ddb-cross-tests-"))
+    print("Working directory: %s" % work_root)
+    print("Implementations: %s"
+          % ", ".join("%s (%s)" % (impl.name, " ".join(impl.command))
+                      for impl in implementations))
+    if len(implementations) < 2:
+        print("NOTE: only one implementation given; golden cross cases "
+              "will be skipped.")
+
+    context = Context(work_root)
+    runs = build_runs(implementations, arguments.only)
+    passed = failed = skipped = expected_failures = 0
+    failures = []
+
+    for label, run_case, divergence in runs:
+        if run_case is None:
+            print("SKIP  %s" % label)
+            skipped += 1
+            continue
+        try:
+            run_case(context)
+        except Exception as error:  # CaseFailure or an unexpected error
+            if divergence:
+                print("XFAIL %s\n      known divergence: %s\n      %s"
+                      % (label, divergence, error))
+                expected_failures += 1
+                continue
+            print("FAIL  %s\n      %s" % (label, error))
+            failures.append(label)
+            failed += 1
+            continue
+        if divergence:
+            print("XPASS %s\n      known divergence did not reproduce "
+                  "this run (timing-dependent, or fixed -- if fixed, "
+                  "remove it from KNOWN_DIVERGENCES)" % label)
+            passed += 1
+            continue
+        print("PASS  %s" % label)
+        passed += 1
+
+    print()
+    print("Passed %d, failed %d, expected failures %d, skipped %d, total %d"
+          % (passed, failed, expected_failures, skipped, len(runs)))
+    if failures:
+        print("Failing cases:")
+        for label in failures:
+            print("  - %s" % label)
+
+    if arguments.keep:
+        print("Kept working directory: %s" % work_root)
+    if not arguments.keep:
+        shutil.rmtree(work_root, ignore_errors=True)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

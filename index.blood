@@ -2,8 +2,9 @@ namespace ddb_blood
 
 // One line of a backup instance index (backups/<set>.<when>), format V2:
 //   F uid:gid:mode ctime mtime - size hash variant "path"
-// Directories use type D, hash "-", variant 0, size 0 in the file
-// (Node's parser forces D size to 0 whatever is written).
+// Directories use type D and hash "-". Node writes the directory's own
+// stat size in the size field; its parser ignores it (forces 0), and so
+// does this one. Blood writes 0.
 pub struct Entry {
     pub kind: str
     pub mode: str
@@ -57,18 +58,22 @@ pub fn parse_entry(line: str) -> Option<Entry> {
         if kind == "F" && !is_sha256_hex(hash) {
             return .None
         }
-        if kind == "D" && (hash != "-" || size != 0 || variant != 0) {
+        if kind == "D" && (hash != "-" || variant != 0) {
             return .None
         }
         if !is_safe_relative_path(path, kind == "D") {
             return .None
+        }
+        let entry_size = size
+        if kind == "D" {
+            entry_size = 0
         }
         return .Some(Entry {
             kind: kind,
             mode: mode,
             ctime: ctime,
             mtime: mtime,
-            size: size,
+            size: entry_size,
             hash: hash,
             variant: variant,
             path: path,
@@ -173,6 +178,15 @@ test "parse node-style line with uid gid" {
     assert parsed_entry.path == "x.txt"
 }
 
+test "parse node directory line with stat size" {
+    // Node writes the directory's stat size; it must be accepted and ignored.
+    let line = "D 0:0:40770 2026-12-27T21:54:37.440Z 2026-12-27T21:54:37.440Z - 80 - 0 \"sub\""
+    let .Some(parsed_entry) = parse_entry(line) else { assert false }
+    assert parsed_entry.kind == "D"
+    assert parsed_entry.size == 0
+    assert parsed_entry.path == "sub"
+}
+
 test "malformed entry lines are rejected" {
     let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     assert parse_entry("F ::100644 2026-12-27T10:00:00.000Z 2026-12-27T10:00:00.000Z - five $hash 0 \"x.txt\"").is_none()
@@ -180,5 +194,5 @@ test "malformed entry lines are rejected" {
     assert parse_entry("F ::100644 2026-12-27T10:00:00.000Z 2026-12-27T10:00:00.000Z ? 5 $hash 0 \"x.txt\"").is_none()
     assert parse_entry("F ::100644 2026-12-27T10:00:00.000Z 2026-12-27T10:00:00.000Z - 5 $hash 0 \"../x.txt\"").is_none()
     assert parse_entry("F ::100644 2026-12-27T10:00:00.000Z 2026-12-27T10:00:00.000Z - 5 $hash 0 \"\"").is_none()
-    assert parse_entry("D ::40755 2026-12-27T10:00:00.000Z 2026-12-27T10:00:00.000Z - 9 - 0 \"dir\"").is_none()
+    assert parse_entry("D ::40755 2026-12-27T10:00:00.000Z 2026-12-27T10:00:00.000Z - 9 abc 0 \"dir\"").is_none()
 }

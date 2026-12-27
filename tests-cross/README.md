@@ -1,0 +1,82 @@
+# Cross-implementation tests: Node ddb vs Blood ddb
+
+One Python script, no dependencies, runs the same backup / restore /
+verify scenarios against the Node version, the Blood version, and —
+the point — across them: a store written by one must verify and
+restore with the other, because both speak hash-v5.
+
+## Run it
+
+```sh
+# Both implementations, including the golden cross cases
+python3 tests-cross/run_cross_tests.py \
+    --blood ./ddb \
+    --node "node /path/to/ddb/ddb.js"
+
+# One implementation only (golden cases are skipped, with a note)
+python3 tests-cross/run_cross_tests.py --blood ./ddb
+```
+
+Windows:
+
+```powershell
+py tests-cross\run_cross_tests.py --blood .\ddb.exe --node "node C:\dev\ddb\ddb.js"
+```
+
+The Node version needs its npm dependencies installed (`npm install`
+in the ddb checkout) or a built executable. Tree comparison (file
+lists, sizes, SHA-256) is done in the script, so no `diff` needed.
+`--only TEXT` filters cases, `--keep` keeps the temp working
+directory, `--list` lists cases. Exit code 0 means everything passed;
+expected failures (XFAIL) and skips don't count.
+
+## Cases
+
+Per implementation: basic backup/verify/restore (empty file/dir,
+nested dirs, spaces and unicode in names), large files (3 MB random +
+~4 MB compressible), dedup and second-backup-stores-nothing,
+excludes/includes (`**/*.log`, include override, bare name at any
+depth), verbose `a+`/`a=`/`u+`/`--` indicators,
+modified/added/removed between backups, multiple sets and
+`--when` instances, corrupt blob detection, missing blob detection,
+rerun self-heals missing and truncated blobs, kill-mid-backup then
+rerun, hand-restore a blob with gzip, index human-readability.
+
+Cross: **golden** backup/verify/restore both directions (basic and
+large), and merging two destinations by copying `files.db` +
+`backups` (each implementation writes one store, both read the
+merged result).
+
+## Known divergences (XFAIL)
+
+Encoded in `KNOWN_DIVERGENCES` in the script; a pass there prints
+XPASS as a prompt to remove the entry.
+
+- **Node, bare exclude at any depth:** the manual says
+  `--exclude .git` matches at any depth; `filter.js` anchors it at
+  the source root, so nested `.git` is backed up. Blood follows the
+  manual.
+- **Node, self-heal missing blob:** the unchanged-file shortcut
+  trusts the previous index and never checks the blob exists, so a
+  deleted blob is not rewritten on rerun. Blood rehashes and
+  verifies every blob.
+- **Node, self-heal truncated blob / abort:** a blob truncated by a
+  killed backup makes Node fail that file (`Z_BUF_ERROR`) on every
+  rerun instead of rewriting it, dropping it from the index; verify
+  then passes and restore is silently incomplete. The kill-based
+  case is timing-dependent (XPASS when the kill lands harmlessly);
+  the truncated-blob case reproduces it deterministically.
+- **Node verify exit code:** verify prints `ERROR ...` / Damaged /
+  Missing counts but exits 0. The suite treats the report as
+  detection; Blood exits 1.
+
+## First run findings (2026-12-27, Muse's VM)
+
+Node ddb ran here after `npm install` in a copy of the checkout.
+The golden test immediately found a real Blood bug: Node writes the
+directory's stat size in `D` index lines, and Blood's parser
+rejected any non-zero directory size, so Blood could not read a
+Node store at all. Fixed (accept and ignore, like Node's own
+parser), with a unit test. After the fix: 32 passed, 3 expected
+failures (the Node divergences above), 0 failed, including golden
+cross-compatibility both directions.
