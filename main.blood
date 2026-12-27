@@ -3,9 +3,9 @@ namespace ddb_blood
 pub fn usage() -> str {
     """
 ddb (Blood rewrite, phase 1: local hash-v5 only)
-  blood run -- backup  --from SRC --to DEST [--set-name NAME] [--exclude PATTERN]...
-  blood run -- restore --to DEST --output DIR [--set-name NAME] [--when current|STAMP]
-  blood run -- verify  --to DEST [--set-name NAME] [--when current|STAMP]
+  ddb backup  --from SRC --to DEST [--set-name NAME] [--exclude PATTERN]...
+  ddb restore --to DEST --output DIR [--set-name NAME] [--when current|STAMP]
+  ddb verify  --to DEST [--set-name NAME] [--when current|STAMP]
 """
 }
 

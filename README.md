@@ -39,7 +39,7 @@ Evidence: `lib/hash-filesystem-v5.js`, `lib/backup-log.js`,
   is compact JSON.)
 - Blob path: `files.db/aa/bb/<hash[4..]>.<size>` where `aa`/`bb` are the
   first 4 hex digits of the file's SHA-256 (lowercase hex, whole file) and
-  `size` is the uncompressed byte count. No variant in v5 (index variant
+  `size` is the uncompressed byte count. Variant was originally for hash clashes; dropped as expensive and unnecessary, kept in the index only for backward compatibility (index variant
   field is always `0`).
 - Blob body: a plain gzip stream (Node `zlib.createGzip()` defaults).
   Any gzip reader reads it; Blood's `std.compress.gzip` output is likewise
