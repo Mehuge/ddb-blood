@@ -344,22 +344,40 @@ def case_excludes_and_include_override(context, impl):
           % (impl.name, sorted(restored_files)))
 
 
-def case_exclude_bare_name_any_depth(context, impl):
-    """Manual says a bare name matches at any depth. Blood does; Node's
-    filter.js anchors it at the root, so nested .git is backed up --
-    a known divergence, reported as expected-failure for Node."""
+def case_exclude_bare_name_root_only(context, impl):
+    """Ruled 2026-12-27: Node ddb code is right, manual is wrong.
+    Bare --exclude .git is root-only for both implementations;
+    any-depth is --exclude **/.git."""
     case_dir = context.fresh_dir("exclude-nested-" + impl.name)
     source = case_dir / "source"
+    write_file(source / ".git" / "config", "root git\n")
     write_file(source / "repo" / ".git" / "config", "nested git\n")
     write_file(source / "repo" / "code.txt", "code\n")
-    destination = case_dir / "destination"
-    impl.backup(destination, source, extra=["--exclude", ".git"])
-    entries = read_index_entries(destination)
-    backed_up_paths = [entry["path"] for entry in entries if entry["kind"] == "F"]
-    check("repo/code.txt" in backed_up_paths,
-          "repo/code.txt missing from index (%s): %s" % (impl.name, backed_up_paths))
-    check(not any(".git" in path for path in backed_up_paths),
-          "nested .git was backed up (%s): %s" % (impl.name, backed_up_paths))
+
+    bare_destination = case_dir / "bare-destination"
+    impl.backup(bare_destination, source, extra=["--exclude", ".git"])
+    bare_paths = [entry["path"] for entry in read_index_entries(bare_destination)
+                  if entry["kind"] == "F"]
+    check("repo/code.txt" in bare_paths,
+          "repo/code.txt missing from index (%s): %s" % (impl.name, bare_paths))
+    check(".git/config" not in bare_paths,
+          "root .git was backed up despite --exclude .git (%s): %s"
+          % (impl.name, bare_paths))
+    check("repo/.git/config" in bare_paths,
+          "nested .git missing: bare .git should be root-only (%s): %s"
+          % (impl.name, bare_paths))
+
+    any_depth_destination = case_dir / "any-depth-destination"
+    impl.backup(any_depth_destination, source, extra=["--exclude", "**/.git"])
+    any_depth_paths = [entry["path"]
+                       for entry in read_index_entries(any_depth_destination)
+                       if entry["kind"] == "F"]
+    check("repo/code.txt" in any_depth_paths,
+          "repo/code.txt missing from index (%s): %s"
+          % (impl.name, any_depth_paths))
+    check(not any(".git" in path for path in any_depth_paths),
+          "**/.git failed to exclude a .git (%s): %s"
+          % (impl.name, any_depth_paths))
 
 
 def case_verbose_indicators(context, impl):
@@ -671,7 +689,8 @@ CASES = [
     ("dedup + second backup stores nothing", "single",
      case_dedup_and_second_backup_stores_nothing),
     ("excludes + include override", "single", case_excludes_and_include_override),
-    ("exclude bare name at any depth", "single", case_exclude_bare_name_any_depth),
+    ("exclude bare name root only, **/name any depth", "single",
+     case_exclude_bare_name_root_only),
     ("verbose indicators", "single", case_verbose_indicators),
     ("modified/added/removed between backups", "single",
      case_modified_and_removed_between_backups),
@@ -694,9 +713,6 @@ CASES = [
 # expected behaviour. A failure there is reported as XFAIL (expected),
 # and a pass as XPASS so the divergence notice can be removed.
 KNOWN_DIVERGENCES = {
-    ("exclude bare name at any depth", "node"):
-        "Node filter.js anchors bare names at the source root, "
-        "so nested .git is backed up despite the manual",
     ("rerun self-heals missing blob", "node"):
         "Node's unchanged-file shortcut trusts the previous index and "
         "never checks the blob exists, so a deleted blob is not "

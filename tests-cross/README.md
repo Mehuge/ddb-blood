@@ -35,8 +35,8 @@ expected failures (XFAIL) and skips don't count.
 Per implementation: basic backup/verify/restore (empty file/dir,
 nested dirs, spaces and unicode in names), large files (3 MB random +
 ~4 MB compressible), dedup and second-backup-stores-nothing,
-excludes/includes (`**/*.log`, include override, bare name at any
-depth), verbose `a+`/`a=`/`u+`/`--` indicators,
+excludes/includes (`**/*.log`, include override, bare name root-only
+vs `**/name` any depth), verbose `a+`/`a=`/`u+`/`--` indicators,
 modified/added/removed between backups, multiple sets and
 `--when` instances, corrupt blob detection, missing blob detection,
 rerun self-heals missing and truncated blobs, kill-mid-backup then
@@ -52,10 +52,10 @@ merged result).
 Encoded in `KNOWN_DIVERGENCES` in the script; a pass there prints
 XPASS as a prompt to remove the entry.
 
-- **Node, bare exclude at any depth:** the manual says
-  `--exclude .git` matches at any depth; `filter.js` anchors it at
-  the source root, so nested `.git` is backed up. Blood follows the
-  manual.
+Resolved 2026-12-27: bare `--exclude .git` is root-only in both
+implementations and any-depth is `--exclude **/.git` — the manual
+was ruled wrong and `filter.js` right, so Blood was changed to
+match Node and the former XFAIL removed.
 - **Node, self-heal missing blob:** the unchanged-file shortcut
   trusts the previous index and never checks the blob exists, so a
   deleted blob is not rewritten on rerun. Blood rehashes and

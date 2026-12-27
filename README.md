@@ -29,23 +29,31 @@ Options: `--set-name NAME` (default `default`), `--when current|STAMP`
 interleaved in argument order), `--deep-scan`, `--verbose` and
 `--terse` (backup only).
 
-Include/exclude patterns follow Node's manual: rules are evaluated in
-order, the last matching rule wins, and anything unmatched is included.
+Include/exclude patterns follow Node's `filter.js`: rules are
+evaluated in order, the last matching rule wins, and anything
+unmatched is included. Exclude and include work the same way, and
+every pattern is anchored at the source root. (Node's manual says a
+bare name matches at any depth; ruled on 2026-12-27 that the
+manual is wrong and the code is right.)
 
 | Pattern | Matches |
 |---|---|
-| `node_modules` | Any file or folder named exactly `node_modules`, any depth |
+| `node_modules` | That file or folder in the root only, plus its contents |
+| `**/node_modules` | That file or folder at any depth, plus its contents |
 | `*.log` | `.log` files in the root of the source only |
 | `**/*.log` | `.log` files at any depth |
-| `dist/` | Any folder named `dist` (a file named `dist` is kept) |
+| `dist/` | Contents of the root `dist` folder (`dist` itself is kept) |
+| `**/dist/` | Contents of a `dist` folder at any depth |
 | `src/**` | Everything under `src/` (`src` itself is kept) |
 | `**` | Everything |
 
 `*` matches within one path component; `**` as a whole component
 matches across components. A pattern matching a folder matches
-everything under it. Patterns containing a slash are anchored at the
-source root. So `--exclude '**/*.log' --include keep.log` drops logs
-everywhere except `keep.log`.
+everything under it. So `--exclude .git` excludes only a root `.git`;
+any depth is `--exclude '**/.git'` (quote it so the shell does not
+expand it; `**\.git` also works). Likewise
+`--exclude '**/*.log' --include keep.log` drops logs everywhere
+except `keep.log`.
 
 Like Node, an excluded folder is pruned, so a later `--include`
 beneath it is never seen — unless `--deep-scan` is given, which scans
@@ -53,9 +61,9 @@ excluded folders for subfolders a later rule re-includes (files
 sitting directly in an excluded folder are not rescued, as in Node).
 Deviations from Node's `filter.js`: it builds a regex, so `?`, `[ ]`,
 `+` act as regex syntax there; here they are literal, and `**` inside
-a component (`a**b`) behaves like `*`. The manual's any-depth bare
-name is followed even though the anchored regex in `filter.js` only
-matches it at the root.
+a component (`a**b`) behaves like `*`. Matching is by whole component
+where Node's prefix regex is not: Node's `.git` also matches a root
+`.gitignore`, and `*.log` also matches `a.log.txt`; here neither does.
 
 `--verbose` lists every directory and file backed up on stdout, with
 Node's two-character indicator and the full path:
@@ -144,9 +152,8 @@ each other on Muse's VM. It immediately found a real bug — Node
 writes the directory's stat size in `D` index lines and Blood's
 parser rejected non-zero directory sizes, so Blood could not read a
 Node store. Fixed, with a unit test. Result after the fix: 32
-passed, 3 expected failures (known Node divergences: bare-name
-excludes anchored at root, no self-heal of missing/truncated
-blobs), 0 failed — including Node store → Blood verify/restore and
+passed, 3 expected failures (known Node divergences: no self-heal
+of missing/truncated blobs), 0 failed — including Node store → Blood verify/restore and
 Blood store → Node verify/restore, basic and large files.
 
 Run it yourself:
