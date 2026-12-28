@@ -14,13 +14,16 @@ pub fn hex_pair(byte: u8) -> str {
     "${hex_digits[high_nibble..high_nibble + 1]}${hex_digits[low_nibble..low_nibble + 1]}"
 }
 
-pub fn sha256_hex(bytes: [u8]) -> str {
-    let digest = std.crypto.sha256(bytes)
+pub fn digest_hex(digest: [u8]) -> str {
     let hex_text = ""
     for byte_index in 0..digest.len() {
         hex_text.push(hex_pair(digest[byte_index]))
     }
     hex_text
+}
+
+priv fn sha256_hex(bytes: [u8]) -> str {
+    digest_hex(std.crypto.sha256(bytes))
 }
 
 pub fn octal(value: u64) -> str {

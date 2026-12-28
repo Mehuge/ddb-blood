@@ -2,7 +2,7 @@ namespace ddb_blood
 
 pub fn usage() -> str {
     """
-ddb (Blood rewrite, phase 1: local hash-v5 only)
+ddb (Blood rewrite, local hash-v5 only)
   ddb backup  DEST --source SRC [--set-name NAME] [--exclude PATTERN] [--include PATTERN]... [--deep-scan] [--verbose] [--terse]
   ddb restore DEST --output DIR [--set-name NAME] [--when current|STAMP] [--verbose]
   ddb verify  DEST [--set-name NAME] [--when current|STAMP] [--verbose]

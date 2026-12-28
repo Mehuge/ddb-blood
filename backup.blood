@@ -36,6 +36,10 @@ pub struct BackupRun {
     pub has_previous_backup: bool
     pub previous_backup_time: str
     pub previous_entries: Map<str, Entry>
+    pub chunk_size: u64
+    // Makes temporary blob names unique to this run, so concurrent
+    // backups storing the same content do not share one temp file.
+    pub temp_suffix: str
     pub started_at: u64
     pub last_progress_report_at: u64
     pub last_index_flush_at: u64
@@ -58,9 +62,7 @@ pub fn backup(source_dir: str, destination: str, set_name: str, move filter_rule
         std.sys.Stdio.eprintln("error: destination $destination is the source directory itself")
         return 2
     }
-    if !require_store(destination, true)? {
-        return 1
-    }
+    let .Some(chunk_size) = require_store(destination, true)? else { return 1 }
     let started_at = std.sys.Clock.now()
     // Only verbose/terse need the previous index; a plain backup
     // does not pay to read and parse it.
@@ -84,6 +86,8 @@ pub fn backup(source_dir: str, destination: str, set_name: str, move filter_rule
         has_previous_backup: has_previous_backup,
         previous_backup_time: previous_backup_time,
         previous_entries: previous_entries,
+        chunk_size: chunk_size,
+        temp_suffix: "${instance_stamp(std.sys.Clock.wall())}-$started_at",
         started_at: started_at,
         last_progress_report_at: started_at,
         // Zero, so the first progress report also flushes the running
@@ -139,7 +143,7 @@ pub fn report_progress_if_due(mut run: BackupRun, stats: Stats, index_text: str)
     std.sys.write_text(index_path(run.destination, run.set_name, "running"), index_text)?
 }
 
-pub fn walk(directory: str, relative_path: str, mut run: BackupRun, mut stats: Stats, mut index_text: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+pub fn walk(directory: str, relative_path: str, mut run: BackupRun, mut stats: Stats, mut index_text: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let directory_stat = std.sys.Fs.stat(directory)?
     stats.folders += 1
     let directory_mtime = iso_millis(directory_stat.modified)
@@ -191,16 +195,19 @@ pub fn walk(directory: str, relative_path: str, mut run: BackupRun, mut stats: S
     }
 }
 
-pub fn backup_file(file_path: str, relative_path: str, mut run: BackupRun, mut stats: Stats, mut index_text: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+pub fn backup_file(file_path: str, relative_path: str, mut run: BackupRun, mut stats: Stats, mut index_text: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let file_stat = std.sys.Fs.stat(file_path)?
-    let file_bytes = std.sys.Fs.read(file_path)?
-    let content_hash = sha256_hex(file_bytes)
-    let newly_stored = put_blob(run.destination, file_bytes, content_hash)?
+    let file_size = file_stat.len
+    // Hash first, streaming; put_blob_file deflates only if the
+    // store does not already have this content, so duplicates and
+    // unchanged files cost a hash and nothing more.
+    let content_hash = hash_file(file_path, file_size, run.chunk_size)?
+    let newly_stored = put_blob_file(run.destination, file_path, content_hash, file_size, run.chunk_size, run.temp_suffix)?
     stats.files += 1
-    stats.bytes += file_bytes.len()
+    stats.bytes += file_size
     if newly_stored {
         stats.stored_files += 1
-        stats.stored_bytes += file_bytes.len()
+        stats.stored_bytes += file_size
     }
     let file_ctime = iso_millis(file_stat.changed)
     let file_mtime = iso_millis(file_stat.modified)
@@ -209,7 +216,7 @@ pub fn backup_file(file_path: str, relative_path: str, mut run: BackupRun, mut s
         mode: octal(file_stat.mode.to_u64()),
         ctime: file_ctime.clone(),
         mtime: file_mtime.clone(),
-        size: file_bytes.len(),
+        size: file_size,
         hash: content_hash,
         variant: 0,
         path: relative_path.clone(),
@@ -219,7 +226,7 @@ pub fn backup_file(file_path: str, relative_path: str, mut run: BackupRun, mut s
     // = blob already present, - unchanged so nothing stored.
     // Excluded and skipped entries are not listed at all.
     if run.verbose || run.terse {
-        let modified_indicator = file_modified_indicator(run.previous_entries.lookup("F:$relative_path"), file_bytes.len(), file_ctime, file_mtime, run.previous_backup_time)
+        let modified_indicator = file_modified_indicator(run.previous_entries.lookup("F:$relative_path"), file_size, file_ctime, file_mtime, run.previous_backup_time)
         let stored_indicator = stored_indicator(modified_indicator, newly_stored)
         if run.verbose {
             std.sys.Stdio.write_out("$modified_indicator$stored_indicator ${join_path(run.source_dir, relative_path)}\n")?
@@ -236,7 +243,7 @@ pub fn backup_file(file_path: str, relative_path: str, mut run: BackupRun, mut s
 // subfolders that are not excluded (a later --include won), and back
 // those up normally. Files sitting directly in an excluded folder
 // are not rescued, exactly as in Node: only folders are scanned.
-pub fn scan_excluded_directory(directory: str, relative_path: str, mut run: BackupRun, mut stats: Stats, mut index_text: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+pub fn scan_excluded_directory(directory: str, relative_path: str, mut run: BackupRun, mut stats: Stats, mut index_text: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let directory_entries = std.sys.Fs.list(directory)?
     directory_entries.sort_by { left, right => std.text.cmp(left.name, right.name) }
     for directory_entry in directory_entries {

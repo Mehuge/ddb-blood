@@ -38,38 +38,15 @@ pub fn parent_path(path: str) -> str {
     std.text.join(components.slice(0, components.len() - 1), "/")
 }
 
-pub enum BlobCheck {
-    Missing,
-    Corrupt,
-    Good { bytes: Vec<u8> },
-}
-
-// One place decides what a good blob is, so restore and verify cannot
-// drift apart: present, valid gzip, right length, right hash.
-pub fn check_blob(destination: str, entry: Entry) -> BlobCheck needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !std.sys.Fs.exists(blob_path(destination, entry.hash, entry.size))? {
-        return .Missing
-    }
-    let blob_bytes = read_blob(destination, entry.hash, entry.size)?
-    if blob_bytes is .Some(bytes) {
-        if bytes.len() != entry.size || sha256_hex(bytes) != entry.hash {
-            return .Corrupt
-        }
-        return .Good { bytes: bytes }
-    }
-    .Corrupt
-}
-
 pub fn restore(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     if !is_safe_instance_name(options.set_name) || !is_safe_instance_name(options.when) {
         std.sys.Stdio.eprintln("error: unsafe set name or instance stamp")
         return 2
     }
-    if !require_store(options.destination, false)? {
-        return 1
-    }
+    let .Some(chunk_size) = require_store(options.destination, false)? else { return 1 }
     let index = read_index(options.destination, options.set_name, options.when)?
     std.sys.Fs.make_dir_all(options.output_dir)?
+    let temp_suffix = "${instance_stamp(std.sys.Clock.wall())}"
     let restored_count: u64 = 0
     let corrupt_count: u64 = 0
     for entry in index.entries {
@@ -83,13 +60,15 @@ pub fn restore(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sy
         if options.verbose {
             std.sys.Stdio.write_out("${join_path(options.output_dir, entry.path)}\n")?
         }
-        let checked_blob = check_blob(options.destination, entry)?
-        if checked_blob is .Good(bytes) {
-            let parent = parent_path(entry.path)
-            if !parent.is_empty() {
-                std.sys.Fs.make_dir_all(join_path(options.output_dir, parent))?
-            }
-            std.sys.Fs.write(join_path(options.output_dir, entry.path), bytes)?
+        let parent = parent_path(entry.path)
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(join_path(options.output_dir, parent))?
+        }
+        // Streams to a temporary file beside the target and renames
+        // into place only if the blob hashes correctly, so a corrupt
+        // blob leaves no partial file behind.
+        let blob_outcome = stream_blob(options.destination, entry.hash, entry.size, chunk_size, .Some(join_path(options.output_dir, entry.path)), temp_suffix)?
+        if blob_outcome is .Good {
             restored_count += 1
             continue
         }
@@ -108,9 +87,7 @@ pub fn verify(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys
         std.sys.Stdio.eprintln("error: unsafe set name or instance stamp")
         return 2
     }
-    if !require_store(options.destination, false)? {
-        return 1
-    }
+    let .Some(chunk_size) = require_store(options.destination, false)? else { return 1 }
     let index = read_index(options.destination, options.set_name, options.when)?
     if options.verbose {
         std.sys.Stdio.write_out("SOURCE ${index.source_root}\n")?
@@ -121,8 +98,8 @@ pub fn verify(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys
         if entry.kind != "F" {
             continue
         }
-        let checked_blob = check_blob(options.destination, entry)?
-        if checked_blob is .Good(bytes) {
+        let checked_blob = stream_blob(options.destination, entry.hash, entry.size, chunk_size, .None, "")?
+        if checked_blob is .Good {
             if options.verbose {
                 std.sys.Stdio.write_out("OK ${entry.hash} ${entry.variant} ${entry.size} ${entry.path}\n")?
             }

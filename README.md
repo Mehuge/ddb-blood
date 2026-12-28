@@ -1,9 +1,10 @@
-# ddb in Blood — phase 1
+# ddb in Blood — phases 1–2
 
 A rewrite (not a line-by-line port) of [Mehuge/ddb](https://github.com/mehuge/ddb)
 in the [Blood](https://github.com/anomalyco/blood) language, binary compatible
-with the **hash-v5** store format. Phase 1 is the sync local core only:
-`backup`, `restore`, `verify`. No server, no auth, no remote.
+with the **hash-v5** store format. So far it is the sync local core only:
+`backup`, `restore`, `verify`, all streaming (phase 2). No server, no
+auth, no remote.
 
 > Blood is early pre-alpha and its crypto/TLS are unaudited. This is a
 > learning project — do not point it at backups you cannot afford to lose
@@ -114,14 +115,21 @@ Evidence: `lib/hash-filesystem-v5.js`, `lib/backup-log.js`,
 - Destination layout: `config.json`, `files.db/`, `backups/`.
 - `config.json`: `{"version":1,"fstype":"hash-v5","saved":"<ISO-8601 ms UTC>"}`
   (Node's `JSON.stringify(config, '  ')` ignores the string replacer, so it
-  is compact JSON.)
+  is compact JSON.) Stores created here add `"chunkSize":1048576` — the
+  streaming chunk size in bytes, editable per destination (1024 to
+  64 MiB; absent means the 1 MiB default). Node only checks `fstype`
+  and preserves unknown fields when it rewrites the config, verified
+  by backing up into a Blood-created store with Node and back.
 - Blob path: `files.db/aa/bb/<hash[4..]>.<size>` where `aa`/`bb` are the
   first 4 hex digits of the file's SHA-256 (lowercase hex, whole file) and
   `size` is the uncompressed byte count. Variant was originally for hash clashes; dropped as expensive and unnecessary, kept in the index only for backward compatibility (index variant
   field is always `0`).
 - Blob body: a plain gzip stream (Node `zlib.createGzip()` defaults).
   Any gzip reader reads it; Blood's `std.compress.gzip` output is likewise
-  readable by system `gzip -dc` (verified).
+  readable by system `gzip -dc` (verified). Since phase 2, a blob over
+  one chunk is several gzip members concatenated, one per chunk —
+  still one valid gzip stream (RFC 1952), read happily by Node's zlib,
+  system gzip and Blood's decoder, at about 0.1% of blob size.
 - Instance index: `backups/<setname>.<when>` where `when` is `running`,
   `current` (hard link to newest in Node; a copy here), or a timestamp
   stamp `YYYYMMDDTHHMMSSmmmZ` (ISO with `-`, `:` and `.` removed).
@@ -171,8 +179,6 @@ python3 tests-cross/run_cross_tests.py --blood ./ddb --node "node /path/to/ddb/d
 
 ## Known gaps vs Node ddb
 
-- Whole files are read into memory (no streaming yet); very large files
-  will be slow/memory-heavy. Streaming hash+gzip is phase 2.
 - uid/gid written empty (`::100644`, as Node does on Windows) — Blood's
   `Stat` does not expose them. Node's parser accepts this.
 - Restore does not restore mode/mtime/ownership, and does not skip
@@ -193,34 +199,28 @@ cross-tested against Node ddb in both directions. Foundations first,
 destructive commands last; every phase ends with the cross-implementation
 suite still passing.
 
-### Phase 2 — streaming + atomic blobs
+### Phase 2 — streaming + atomic blobs (done 2026-12-28)
 
-Stop reading whole files into memory. Blood's std has incremental
-SHA-256 (`std.crypto.Sha256`), chunked file IO (`Fs.read_some` /
-`Fs.write_all`) and a streaming gzip decoder for restore/verify — but no
-streaming gzip *encoder*; `std.compress.gzip.compress` takes the whole
-input. Options, in order of preference:
+Files are hashed first, streaming with incremental SHA-256; the blob
+is deflated only if the store does not already have good content
+under that hash, so duplicates and unchanged files cost a hash and
+nothing more. Blood's std has no streaming gzip encoder, so deflate
+works in chunks (1 MiB by default, `chunkSize` in config.json): each
+chunk becomes its own gzip member and the members are concatenated
+into a temporary blob, renamed into place when complete. An
+interrupted backup leaves at most a temp file, never a truncated
+blob under a real hash name (the Node bug the cross-tests found).
+The source is hashed again while deflating, so a file that changes
+mid-backup fails the backup instead of storing content that does not
+match its hash. Restore and verify stream through the gzip decoder
+the same way; restore writes to a temporary file beside the target
+and renames only once the hash checks out, so a corrupt blob leaves
+no partial file behind.
 
-1. Multi-member gzip: compress in ~1 MB chunks and concatenate the
-   members. Valid gzip that any reader should accept, negligible ratio
-   cost at that chunk size. Needs a spike first proving Node's zlib and
-   system gzip read it happily — hash-v5 compatibility is not negotiable.
-2. Write a streaming deflate encoder. Big and error-prone.
-3. File an upstream issue asking for a streaming encoder and wait.
-
-Order of operations follows Node: hash first (streaming), check whether
-that hash already exists in the store, and only deflate if it does not.
-Hashing during deflate in a single pass would save a read, but would
-waste the deflate CPU and the temp-blob write on every file whose content
-is already stored — duplicates, moved files, anything deduped. A second
-read (usually from page cache) is cheaper than compressing something you
-then throw away.
-
-The deflate pass writes to a temporary blob and renames it into place,
-rather than Node's direct write to the final blob path. That gives
-atomic blobs and cleaner abort behaviour — an interrupted backup leaves
-at most a temp file, never a truncated blob under a real hash name (the
-Node bug the cross-tests found).
+Measured on the VM: backing up a 60 MiB file peaked at about 11 MiB
+of memory. Cross-suite after the change: 35 passed, 2 expected
+failures (known Node divergences), 0 failed, including 3 MiB files
+crossing in both directions.
 
 ### Phase 3 — incremental reuse + `--check-hash`
 
@@ -270,7 +270,7 @@ field (kept only for backward compatibility, always `0`).
 - `main.blood` — CLI parsing and dispatch
 - `backup.blood` — tree walk, index writing
 - `restore.blood` — restore and verify
-- `store.blood` — hash-v5 blob paths, config, gzip blob IO
+- `store.blood` — hash-v5 blob paths, config, streaming hash/gzip blob IO
 - `index.blood` — V2 index entry format/parse
 - `filter.blood` — include/exclude glob rules
 - `util.blood` — hex, octal, ISO timestamps, path helpers

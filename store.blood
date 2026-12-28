@@ -27,14 +27,29 @@ pub fn is_safe_instance_name(name: str) -> bool {
     !name.contains("/") && !name.contains("\\")
 }
 
+// Files are hashed, deflated and restored in chunks of this many
+// bytes, so memory use does not grow with file size. Blood's std has
+// no streaming gzip encoder, so each chunk is compressed as its own
+// gzip member and the members are concatenated: still one valid gzip
+// stream, readable by Node's zlib and system gzip (verified
+// 2026-12-28), at a measured cost of about 0.1% of blob size at
+// 1 MiB chunks. The chunk size can be set per destination with
+// "chunkSize" in config.json; Node ddb only checks "fstype" there
+// and preserves unknown fields when it rewrites the config, so the
+// extra field does not break compatibility.
+pub const default_chunk_size: u64 = 1048576
+pub const smallest_chunk_size: u64 = 1024
+pub const largest_chunk_size: u64 = 67108864
+
 @derive(std.Json)
 pub struct StoreConfig {
     pub version: u64
     pub fstype: str
     pub saved: str
+    pub chunkSize: Option<u64>
 }
 
-pub fn is_hash_v5_config(config_text: str) -> bool {
+priv fn is_hash_v5_config(config_text: str) -> bool {
     let decoded = try std.json.decode<StoreConfig>(config_text)
     if decoded is .Ok(config) {
         return config.fstype == "hash-v5"
@@ -42,70 +57,299 @@ pub fn is_hash_v5_config(config_text: str) -> bool {
     false
 }
 
+// The chunk size a config asks for: the default when the field is
+// absent (every store written by Node, and by phase 1 here), the
+// configured value when it is in a sane range, and .None when the
+// config is not hash-v5 or the chunk size is unusable, so a
+// hand-edited config cannot make backup loop forever on 0 or try to
+// allocate gigabytes per chunk.
+pub fn config_chunk_size(config_text: str) -> Option<u64> {
+    let decoded = try std.json.decode<StoreConfig>(config_text)
+    let .Ok(config) = decoded else { return .None }
+    if config.fstype != "hash-v5" {
+        return .None
+    }
+    let .Some(chunk_size) = config.chunkSize else { return .Some(default_chunk_size) }
+    if chunk_size < smallest_chunk_size || chunk_size > largest_chunk_size {
+        return .None
+    }
+    .Some(chunk_size)
+}
+
 // Initialise a destination like Node LocalBackup.connect(create=true):
-// files.db/, backups/, config.json {"version":1,"fstype":"hash-v5","saved":...}
-// Returns false if there is no config or it names a different fstype.
-// IO errors (permissions etc.) propagate instead of being read as
-// "does not exist", which could otherwise overwrite a real config.
-pub fn open_store(destination: str, create: bool) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+// files.db/, backups/, config.json {"version":1,"fstype":"hash-v5",...}
+// Returns the chunk size to use, or .None if there is no config, it
+// names a different fstype, or its chunkSize is unusable. IO errors
+// (permissions etc.) propagate instead of being read as "does not
+// exist", which could otherwise overwrite a real config.
+pub fn open_store(destination: str, create: bool) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let config_path = "${destination}/config.json"
     if create {
         std.sys.Fs.make_dir_all("${destination}/files.db")?
         std.sys.Fs.make_dir_all("${destination}/backups")?
         if !std.sys.Fs.exists(config_path)? {
             let saved = iso_millis(std.sys.Clock.wall())
-            std.sys.write_text(config_path, "{\"version\":1,\"fstype\":\"hash-v5\",\"saved\":\"$saved\"}")?
-            return true
+            std.sys.write_text(config_path, "{\"version\":1,\"fstype\":\"hash-v5\",\"saved\":\"$saved\",\"chunkSize\":$default_chunk_size}")?
+            return .Some(default_chunk_size)
         }
     }
     if !std.sys.Fs.exists(config_path)? {
-        return false
+        return .None
     }
     let config_text = std.sys.Fs.read_text(config_path)?
-    is_hash_v5_config(config_text)
+    config_chunk_size(config_text)
 }
 
 // open_store plus the error message every command prints the same way.
-pub fn require_store(destination: str, create: bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    if open_store(destination, create)? {
-        return true
+pub fn require_store(destination: str, create: bool) -> Option<u64> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let chunk_size = open_store(destination, create)?
+    if chunk_size.is_some() {
+        return chunk_size
     }
     std.sys.Stdio.eprintln("error: $destination is not a hash-v5 destination")
-    false
+    .None
 }
 
-// Store bytes as a gzip blob. Returns true if a blob was written.
-// An existing blob is only trusted after checking it decompresses to
-// bytes with the right hash; a corrupt leftover (e.g. from an
-// interrupted earlier backup) is rewritten instead of being deduped
-// against forever.
-pub fn put_blob(destination: str, bytes: [u8], hash: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    let path = blob_path(destination, hash, bytes.len())
+// How many bytes of a file of file_size remain at offset, capped at
+// one chunk. Zero once offset reaches the end, which is what stops
+// an exact-boundary file gaining a trailing empty gzip member.
+pub fn chunk_length(file_size: u64, offset: u64, chunk_size: u64) -> u64 {
+    if offset >= file_size {
+        return 0
+    }
+    let remaining = file_size - offset
+    if remaining < chunk_size {
+        return remaining
+    }
+    chunk_size
+}
+
+// Compress bytes as concatenated gzip members, one per chunk. The
+// streaming file path below does the same thing chunk by chunk; this
+// in-memory version exists so the member layout can be tested
+// directly. An empty input still gets one (empty) member, because a
+// zero-byte blob would not be valid gzip at all.
+priv fn compress_in_chunks(bytes: [u8], chunk_size: u64) -> Vec<u8> {
+    let compressed = std.bytes.Bytes.new()
+    if bytes.is_empty() {
+        compressed.push_bytes(std.compress.gzip.compress(bytes))
+        return std.bytes.Bytes.into_vec(move compressed)
+    }
+    let offset: u64 = 0
+    while offset < bytes.len() {
+        let length = chunk_length(bytes.len(), offset, chunk_size)
+        compressed.push_bytes(std.compress.gzip.compress(bytes[offset..offset + length]))
+        offset += length
+    }
+    std.bytes.Bytes.into_vec(move compressed)
+}
+
+// SHA-256 of the first file_size bytes of a file, read a chunk at a
+// time. Hashing first, before any deflate, is what lets backup skip
+// compressing content the store already has.
+pub fn hash_file(file_path: str, file_size: u64, chunk_size: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(file_path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let hasher = std.crypto.Sha256.new()
+    let offset: u64 = 0
+    while offset < file_size {
+        let length = chunk_length(file_size, offset, chunk_size)
+        let chunk = std.sys.Fs.read_exact_at(file, offset, length)?
+        hasher.update(chunk)
+        offset += length
+    }
+    digest_hex(hasher.finish())
+}
+
+@derive(Copy)
+pub enum BlobOutcome {
+    Missing,
+    Corrupt,
+    Good,
+}
+
+// Stream a blob through the gzip decoder a chunk at a time, hashing
+// what comes out. Good means present, valid gzip, exactly size
+// bytes, and the right hash; anything else present is Corrupt,
+// including a valid gzip of the wrong content. When output_path is
+// given the bytes are written to a temporary file beside it and
+// renamed into place only once the blob has proved good, so a
+// corrupt blob never leaves a partial file at the real path. The
+// temporary name is the output path plus a suffix the caller makes
+// unique per run, so concurrent restores do not share one.
+pub fn stream_blob(destination: str, hash: str, size: u64, chunk_size: u64, output_path: Option<str>, temp_suffix: str) -> BlobOutcome needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = blob_path(destination, hash, size)
+    if !std.sys.Fs.exists(path)? {
+        return .Missing
+    }
+    let temp_path = ""
+    if output_path is .Some(wanted_path) {
+        temp_path = "$wanted_path.ddb-partial-$temp_suffix"
+    }
+    // The inner function owns both open files and closes them on
+    // every exit; only then is it safe to rename or remove the
+    // temporary output, which Windows will not do while it is open.
+    let outcome = stream_blob_to_temp(path, hash, size, chunk_size, temp_path)?
+    if outcome is .Good {
+        if output_path is .Some(wanted_path) {
+            std.sys.Fs.rename(temp_path, wanted_path)?
+        }
+        return .Good
+    }
+    if !temp_path.is_empty() && std.sys.Fs.exists(temp_path)? {
+        std.sys.Fs.remove(temp_path)?
+    }
+    outcome
+}
+
+pub fn stream_blob_to_temp(path: str, hash: str, size: u64, chunk_size: u64, temp_path: str) -> BlobOutcome needs { std.sys.Fs } fails { std.sys.IoError } {
+    let blob_size = std.sys.Fs.stat(path)?.len
+    let blob_file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move blob_file)
+    if temp_path.is_empty() {
+        return decode_blob(blob_file, .None, blob_size, hash, size, chunk_size)?
+    }
+    let output_file = std.sys.Fs.open(temp_path, .Truncate)?
+    let output_option: Option<std.os.Fd> = .Some(output_file)
+    decode_blob(blob_file, move output_option, blob_size, hash, size, chunk_size)?
+}
+
+pub fn decode_blob(blob_file: std.os.Fd, move output_file: Option<std.os.Fd>, blob_size: u64, hash: str, size: u64, chunk_size: u64) -> BlobOutcome needs { std.sys.Fs } fails { std.sys.IoError } {
+    defer close_output_file(move output_file)
+    let decoder = std.compress.gzip.Decoder.new()
+    let hasher = std.crypto.Sha256.new()
+    let bytes_out: u64 = 0
+    let corrupt = false
+    let offset: u64 = 0
+    while offset < blob_size && !corrupt {
+        let length = chunk_length(blob_size, offset, chunk_size)
+        let compressed_chunk = std.sys.Fs.read_exact_at(blob_file, offset, length)?
+        offset += length
+        let decoded_chunk: Vec<u8> = []
+        let pushed = try decoder.push_bounded(compressed_chunk, chunk_size, mut decoded_chunk)
+        if pushed is .Err(_) {
+            corrupt = true
+            continue
+        }
+        bytes_out += take_decoded(decoded_chunk, mut hasher, output_file)?
+        if bytes_out > size {
+            corrupt = true
+            continue
+        }
+        // The decoder may still hold decoded bytes beyond one chunk;
+        // drain them with empty input until it gives back less than
+        // a full chunk.
+        let draining = true
+        while draining && !corrupt {
+            decoded_chunk.clear()
+            let drained = try decoder.push_bounded([], chunk_size, mut decoded_chunk)
+            if drained is .Err(_) {
+                corrupt = true
+                continue
+            }
+            let .Ok((_, drained_count)) = drained else { corrupt = true; continue }
+            bytes_out += take_decoded(decoded_chunk, mut hasher, output_file)?
+            if bytes_out > size {
+                corrupt = true
+            }
+            if drained_count < chunk_size {
+                draining = false
+            }
+        }
+    }
+    while !corrupt && !decoder.is_finished() {
+        let decoded_chunk: Vec<u8> = []
+        let finished = try decoder.finish_bounded(chunk_size, mut decoded_chunk)
+        if finished is .Err(_) {
+            corrupt = true
+            continue
+        }
+        let .Ok(finished_count) = finished else { corrupt = true; continue }
+        bytes_out += take_decoded(decoded_chunk, mut hasher, output_file)?
+        if bytes_out > size {
+            corrupt = true
+        }
+        if finished_count == 0 && !decoder.is_finished() {
+            corrupt = true
+        }
+    }
+    if corrupt || bytes_out != size || digest_hex(hasher.finish()) != hash {
+        return .Corrupt
+    }
+    .Good
+}
+
+pub fn close_output_file(move output_file: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move output_file {
+        .Some(file) => std.sys.Fs.close_quiet(move file),
+        .None => (),
+    }
+}
+
+// Hash one decoded chunk and write it out when restoring. Returns
+// how many bytes it was, for the caller's running total.
+pub fn take_decoded(decoded_bytes: [u8], mut hasher: std.crypto.Sha256, output_file: Option<std.os.Fd>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    hasher.update(decoded_bytes)
+    if output_file is .Some(file) {
+        std.sys.Fs.write_all(file, decoded_bytes)?
+    }
+    decoded_bytes.len()
+}
+
+// Store a file as a gzip blob, deflating in chunks. Returns true if
+// a blob was written. Hash first (the caller did), deflate only if
+// the store does not already have good content under that hash: an
+// existing blob is trusted only after streaming it back and checking
+// its hash, so a corrupt leftover is rewritten instead of being
+// deduped against forever. The new blob is written to a temporary
+// name and renamed into place, so an interrupted backup leaves at
+// most a temp file, never a truncated blob under a real hash name.
+// The source is hashed again while deflating; if it changed under
+// us, the temp blob is dropped and the backup fails rather than
+// storing content that does not match its hash.
+pub fn put_blob_file(destination: str, source_path: str, hash: str, size: u64, chunk_size: u64, temp_suffix: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = blob_path(destination, hash, size)
     if std.sys.Fs.exists(path)? {
-        let existing = read_blob(destination, hash, bytes.len())?
-        if existing is .Some(existing_bytes) && sha256_hex(existing_bytes) == hash {
+        let existing = stream_blob(destination, hash, size, chunk_size, .None, temp_suffix)?
+        if existing is .Good {
             return false
         }
     }
     std.sys.Fs.make_dir_all(blob_dir(destination, hash))?
-    std.sys.Fs.write(path, std.compress.gzip.compress(bytes))?
+    let temp_path = "$path.ddb-partial-$temp_suffix"
+    // The inner function owns both open files and closes them on
+    // every exit; only then is it safe to rename or remove the
+    // temporary blob, which Windows will not do while it is open.
+    let written_hash = write_temp_blob(source_path, temp_path, size, chunk_size)?
+    if written_hash != hash {
+        std.sys.Fs.remove(temp_path)?
+        fail std.Malformed { at: 0 }
+    }
+    std.sys.Fs.rename(temp_path, path)?
     true
 }
 
-// .None means the blob is not valid gzip (corrupt), as opposed to an IO
-// error, which propagates. A corrupt blob for an empty file is still
-// corrupt, even though the empty bytes would hash correctly.
-pub fn read_blob(destination: str, hash: str, size: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let compressed_bytes = std.sys.Fs.read(blob_path(destination, hash, size))?
-    let output_capacity = size
-    if output_capacity == 0 {
-        output_capacity = 1
+// Deflate the first size bytes of source_path into temp_path, one
+// gzip member per chunk, returning the hash of what was actually
+// read so the caller can spot a source that changed mid-backup.
+pub fn write_temp_blob(source_path: str, temp_path: str, size: u64, chunk_size: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let source_file = std.sys.Fs.open(source_path, .Read)?
+    defer std.sys.Fs.close_quiet(move source_file)
+    let temp_file = std.sys.Fs.open(temp_path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move temp_file)
+    let hasher = std.crypto.Sha256.new()
+    if size == 0 {
+        std.sys.Fs.write_all(temp_file, std.compress.gzip.compress([]))?
     }
-    let decompressed = try std.compress.gzip.decompress(compressed_bytes, output_capacity)
-    if decompressed is .Ok(bytes) {
-        return .Some(bytes)
+    let offset: u64 = 0
+    while offset < size {
+        let length = chunk_length(size, offset, chunk_size)
+        let chunk = std.sys.Fs.read_exact_at(source_file, offset, length)?
+        hasher.update(chunk)
+        std.sys.Fs.write_all(temp_file, std.compress.gzip.compress(chunk))?
+        offset += length
     }
-    .None
+    digest_hex(hasher.finish())
 }
 
 test "blob path layout" {
@@ -120,6 +364,35 @@ test "gzip roundtrip" {
     assert decompressed_bytes == original_bytes
 }
 
+test "chunked gzip roundtrip" {
+    let original_bytes = std.bytes.of_str("hello hello hello world world world")
+    let compressed_bytes = compress_in_chunks(original_bytes, 4)
+    let decompressed_bytes = std.compress.gzip.decompress(compressed_bytes, original_bytes.len())?
+    assert decompressed_bytes == original_bytes
+    // Each chunk is its own member, concatenated.
+    let expected_bytes = std.bytes.Bytes.new()
+    expected_bytes.push_bytes(std.compress.gzip.compress(std.bytes.of_str("hell")))
+    expected_bytes.push_bytes(std.compress.gzip.compress(std.bytes.of_str("o he")))
+    assert compress_in_chunks(std.bytes.of_str("hello he"), 4) == expected_bytes.view_of()
+}
+
+test "chunked gzip exact boundary and empty" {
+    // 8 bytes in 4-byte chunks: exactly two members, no trailing
+    // empty member.
+    let boundary_bytes = std.bytes.of_str("12345678")
+    let expected_bytes = std.bytes.Bytes.new()
+    expected_bytes.push_bytes(std.compress.gzip.compress(std.bytes.of_str("1234")))
+    expected_bytes.push_bytes(std.compress.gzip.compress(std.bytes.of_str("5678")))
+    assert compress_in_chunks(boundary_bytes, 4) == expected_bytes.view_of()
+    assert chunk_length(8, 8, 4) == 0
+    assert chunk_length(8, 6, 4) == 2
+    assert chunk_length(0, 0, 4) == 0
+    // Empty input is one empty member, not zero bytes.
+    assert compress_in_chunks([], 4) == std.compress.gzip.compress([])
+    let decompressed_empty = std.compress.gzip.decompress(compress_in_chunks([], 4), 1)?
+    assert decompressed_empty.is_empty()
+}
+
 test "store config check" {
     assert is_hash_v5_config("{\"version\":1,\"fstype\":\"hash-v5\",\"saved\":\"2026-12-27T10:00:00.000Z\"}")
     assert !is_hash_v5_config("{\"version\":1,\"fstype\":\"other\",\"saved\":\"hash-v5\"}")
@@ -128,4 +401,15 @@ test "store config check" {
     assert is_safe_instance_name("20261227T101034123Z")
     assert !is_safe_instance_name("../escape")
     assert !is_safe_instance_name("a/b")
+}
+
+test "config chunk size" {
+    // No field (Node-written store): the 1 MiB default.
+    let .Some(defaulted) = config_chunk_size("{\"version\":1,\"fstype\":\"hash-v5\",\"saved\":\"2026-12-27T10:00:00.000Z\"}") else { assert false }
+    assert defaulted == 1048576
+    let .Some(configured) = config_chunk_size("{\"version\":1,\"fstype\":\"hash-v5\",\"saved\":\"2026-12-27T10:00:00.000Z\",\"chunkSize\":4096}") else { assert false }
+    assert configured == 4096
+    assert config_chunk_size("{\"version\":1,\"fstype\":\"hash-v5\",\"saved\":\"x\",\"chunkSize\":0}").is_none()
+    assert config_chunk_size("{\"version\":1,\"fstype\":\"hash-v5\",\"saved\":\"x\",\"chunkSize\":999999999}").is_none()
+    assert config_chunk_size("{\"version\":1,\"fstype\":\"other\",\"saved\":\"x\",\"chunkSize\":4096}").is_none()
 }
