@@ -41,6 +41,15 @@ pub const default_chunk_size: u64 = 1048576
 pub const smallest_chunk_size: u64 = 1024
 pub const largest_chunk_size: u64 = 67108864
 
+// An opened hash-v5 destination: where it is, and the chunk size
+// its config asks for. Functions that work on the store take this
+// whole, instead of destination and chunk size being threaded
+// through every call separately.
+pub struct Store {
+    pub destination: str
+    pub chunk_size: u64
+}
+
 @derive(std.Json)
 pub struct StoreConfig {
     pub version: u64
@@ -78,11 +87,11 @@ pub fn config_chunk_size(config_text: str) -> Option<u64> {
 
 // Initialise a destination like Node LocalBackup.connect(create=true):
 // files.db/, backups/, config.json {"version":1,"fstype":"hash-v5",...}
-// Returns the chunk size to use, or .None if there is no config, it
+// Returns the opened store, or .None if there is no config, it
 // names a different fstype, or its chunkSize is unusable. IO errors
 // (permissions etc.) propagate instead of being read as "does not
 // exist", which could otherwise overwrite a real config.
-pub fn open_store(destination: str, create: bool) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+pub fn open_store(destination: str, create: bool) -> Option<Store> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let config_path = "${destination}/config.json"
     if create {
         std.sys.Fs.make_dir_all("${destination}/files.db")?
@@ -90,21 +99,22 @@ pub fn open_store(destination: str, create: bool) -> Option<u64> needs { std.sys
         if !std.sys.Fs.exists(config_path)? {
             let saved = iso_millis(std.sys.Clock.wall())
             std.sys.write_text(config_path, "{\"version\":1,\"fstype\":\"hash-v5\",\"saved\":\"$saved\",\"chunkSize\":$default_chunk_size}")?
-            return .Some(default_chunk_size)
+            return .Some(Store { destination: destination.clone(), chunk_size: default_chunk_size })
         }
     }
     if !std.sys.Fs.exists(config_path)? {
         return .None
     }
     let config_text = std.sys.Fs.read_text(config_path)?
-    config_chunk_size(config_text)
+    let .Some(chunk_size) = config_chunk_size(config_text) else { return .None }
+    .Some(Store { destination: destination.clone(), chunk_size: chunk_size })
 }
 
 // open_store plus the error message every command prints the same way.
-pub fn require_store(destination: str, create: bool) -> Option<u64> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    let chunk_size = open_store(destination, create)?
-    if chunk_size.is_some() {
-        return chunk_size
+pub fn require_store(destination: str, create: bool) -> Option<Store> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let store = open_store(destination, create)?
+    if store.is_some() {
+        return store
     }
     std.sys.Stdio.eprintln("error: $destination is not a hash-v5 destination")
     .None
@@ -176,8 +186,8 @@ pub enum BlobOutcome {
 // corrupt blob never leaves a partial file at the real path. The
 // temporary name is the output path plus a suffix the caller makes
 // unique per run, so concurrent restores do not share one.
-pub fn inflate_blob(destination: str, hash: str, size: u64, chunk_size: u64, output_path: Option<str>, unique_suffix: str) -> BlobOutcome needs { std.sys.Fs } fails { std.sys.IoError } {
-    let path = blob_path(destination, hash, size)
+pub fn inflate_blob(store: Store, hash: str, size: u64, output_path: Option<str>, unique_suffix: str) -> BlobOutcome needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = blob_path(store.destination, hash, size)
     if !std.sys.Fs.exists(path)? {
         return .Missing
     }
@@ -188,7 +198,7 @@ pub fn inflate_blob(destination: str, hash: str, size: u64, chunk_size: u64, out
     // The inner function owns both open files and closes them on
     // every exit; only then is it safe to rename or remove the
     // temporary output, which Windows will not do while it is open.
-    let outcome = inflate_blob_to(path, hash, size, chunk_size, partial_path)?
+    let outcome = inflate_blob_to(path, hash, size, store.chunk_size, partial_path)?
     if outcome is .Good {
         if output_path is .Some(wanted_path) {
             std.sys.Fs.rename(partial_path, wanted_path)?
@@ -298,31 +308,32 @@ pub fn hash_and_write_inflated(inflated_bytes: [u8], mut hasher: std.crypto.Sha2
     inflated_bytes.len()
 }
 
-// Store a file as a gzip blob, deflating in chunks. Returns true if
-// a blob was written. Hash first (the caller did), deflate only if
-// the store does not already have good content under that hash: an
-// existing blob is trusted only after inflating it back and checking
-// its hash, so a corrupt leftover is rewritten instead of being
-// deduped against forever. The new blob is written to a temporary
-// name and renamed into place, so an interrupted backup leaves at
-// most a temp file, never a truncated blob under a real hash name.
-// The source is hashed again while deflating; if it changed under
-// us, the temp blob is dropped and the backup fails rather than
-// storing content that does not match its hash.
-pub fn put_blob_file(destination: str, source_path: str, hash: str, size: u64, chunk_size: u64, unique_suffix: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let path = blob_path(destination, hash, size)
+// Store a file as a gzip blob, deflating in chunks, reporting
+// whether a blob was newly written. Hash first (the caller did),
+// deflate only if the store does not already have good content
+// under that hash: an existing blob is trusted only after
+// inflating it back and checking its hash, so a corrupt leftover
+// is rewritten instead of being deduped against forever. The new
+// blob is written to a temporary name and renamed into place, so
+// an interrupted backup leaves at most a temp file, never a
+// truncated blob under a real hash name. The source is hashed
+// again while deflating; if it changed under us, the temp blob is
+// dropped and the backup fails rather than storing content that
+// does not match its hash.
+pub fn put_blob_file_reporting_newly_stored(store: Store, source_path: str, hash: str, size: u64, unique_suffix: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = blob_path(store.destination, hash, size)
     if std.sys.Fs.exists(path)? {
-        let existing = inflate_blob(destination, hash, size, chunk_size, .None, unique_suffix)?
+        let existing = inflate_blob(store, hash, size, .None, unique_suffix)?
         if existing is .Good {
             return false
         }
     }
-    std.sys.Fs.make_dir_all(blob_dir(destination, hash))?
+    std.sys.Fs.make_dir_all(blob_dir(store.destination, hash))?
     let partial_path = "$path.ddb-partial-$unique_suffix"
     // The inner function owns both open files and closes them on
     // every exit; only then is it safe to rename or remove the
     // temporary blob, which Windows will not do while it is open.
-    let written_hash = deflate_file_into(source_path, partial_path, size, chunk_size)?
+    let written_hash = deflate_file_returning_hash(source_path, partial_path, size, store.chunk_size)?
     if written_hash != hash {
         std.sys.Fs.remove(partial_path)?
         fail std.Malformed { at: 0 }
@@ -334,7 +345,7 @@ pub fn put_blob_file(destination: str, source_path: str, hash: str, size: u64, c
 // Deflate the first size bytes of source_path into blob_path, one
 // gzip member per chunk, returning the hash of what was actually
 // read so the caller can spot a source that changed mid-backup.
-pub fn deflate_file_into(source_path: str, blob_path: str, size: u64, chunk_size: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn deflate_file_returning_hash(source_path: str, blob_path: str, size: u64, chunk_size: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let source_file = std.sys.Fs.open(source_path, .Read)?
     defer std.sys.Fs.close_quiet(move source_file)
     let blob_file = std.sys.Fs.open(blob_path, .Truncate)?

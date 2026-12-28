@@ -23,7 +23,7 @@ pub fn stats_json(stats: Stats, elapsed_ms: u64) -> str {
 // long walk over a big tree is visibly alive instead of silent.
 pub struct BackupRun {
     pub source_dir: str
-    pub destination: str
+    pub store: Store
     pub set_name: str
     pub filter_rules: Vec<FilterRule>
     pub deep_scan: bool
@@ -36,7 +36,6 @@ pub struct BackupRun {
     pub has_previous_backup: bool
     pub previous_backup_time: str
     pub previous_entries: Map<str, Entry>
-    pub chunk_size: u64
     // Makes temporary blob names unique to this run, so concurrent
     // backups storing the same content do not share one temp file.
     pub unique_suffix: str
@@ -62,7 +61,7 @@ pub fn backup(source_dir: str, destination: str, set_name: str, move filter_rule
         std.sys.Stdio.eprintln("error: destination $destination is the source directory itself")
         return 2
     }
-    let .Some(chunk_size) = require_store(destination, true)? else { return 1 }
+    let .Some(store) = require_store(destination, true)? else { return 1 }
     let started_at = std.sys.Clock.now()
     // Only verbose/terse need the previous index; a plain backup
     // does not pay to read and parse it.
@@ -77,7 +76,7 @@ pub fn backup(source_dir: str, destination: str, set_name: str, move filter_rule
     }
     let run = BackupRun {
         source_dir: source_dir.clone(),
-        destination: destination.clone(),
+        store: store,
         set_name: set_name.clone(),
         filter_rules: filter_rules,
         deep_scan: flags.deep_scan,
@@ -86,7 +85,6 @@ pub fn backup(source_dir: str, destination: str, set_name: str, move filter_rule
         has_previous_backup: has_previous_backup,
         previous_backup_time: previous_backup_time,
         previous_entries: previous_entries,
-        chunk_size: chunk_size,
         unique_suffix: "${instance_stamp(std.sys.Clock.wall())}-$started_at",
         started_at: started_at,
         last_progress_report_at: started_at,
@@ -122,7 +120,7 @@ pub fn backup(source_dir: str, destination: str, set_name: str, move filter_rule
 // At most one progress line a second, and the running index flushed
 // to disk at most every five seconds: visible state without spamming
 // the terminal or rewriting a growing index for every file.
-pub fn report_progress_if_due(mut run: BackupRun, stats: Stats, index_text: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+pub fn report_progress_and_flush_running_index_if_due(mut run: BackupRun, stats: Stats, index_text: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let nanoseconds_per_second: u64 = 1000000000
     let now = std.sys.Clock.now()
     if now - run.last_progress_report_at < nanoseconds_per_second {
@@ -140,7 +138,7 @@ pub fn report_progress_if_due(mut run: BackupRun, stats: Stats, index_text: str)
         return
     }
     run.last_index_flush_at = now
-    std.sys.write_text(index_path(run.destination, run.set_name, "running"), index_text)?
+    std.sys.write_text(index_path(run.store.destination, run.set_name, "running"), index_text)?
 }
 
 pub fn walk(directory: str, relative_path: str, mut run: BackupRun, mut stats: Stats, mut index_text: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
@@ -164,10 +162,10 @@ pub fn walk(directory: str, relative_path: str, mut run: BackupRun, mut stats: S
     let directory_entries = std.sys.Fs.list(directory)?
     directory_entries.sort_by { left, right => std.text.cmp(left.name, right.name) }
     for directory_entry in directory_entries {
-        report_progress_if_due(mut run, stats, index_text)?
+        report_progress_and_flush_running_index_if_due(mut run, stats, index_text)?
         let child_relative_path = join_path(relative_path, directory_entry.name)
         let child_path = join_path(directory, directory_entry.name)
-        if normalized_path(child_path) == normalized_path(run.destination) {
+        if normalized_path(child_path) == normalized_path(run.store.destination) {
             std.sys.Stdio.eprintln("skipping destination inside source: $child_path")
             stats.skipped += 1
             continue
@@ -198,11 +196,11 @@ pub fn walk(directory: str, relative_path: str, mut run: BackupRun, mut stats: S
 pub fn backup_file(file_path: str, relative_path: str, mut run: BackupRun, mut stats: Stats, mut index_text: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let file_stat = std.sys.Fs.stat(file_path)?
     let file_size = file_stat.len
-    // Hash first, streaming; put_blob_file deflates only if the
+    // Hash first, streaming; storing deflates only if the
     // store does not already have this content, so duplicates and
     // unchanged files cost a hash and nothing more.
-    let content_hash = hash_file(file_path, file_size, run.chunk_size)?
-    let newly_stored = put_blob_file(run.destination, file_path, content_hash, file_size, run.chunk_size, run.unique_suffix)?
+    let content_hash = hash_file(file_path, file_size, run.store.chunk_size)?
+    let newly_stored = put_blob_file_reporting_newly_stored(run.store, file_path, content_hash, file_size, run.unique_suffix)?
     stats.files += 1
     stats.bytes += file_size
     if newly_stored {
@@ -247,13 +245,13 @@ pub fn scan_excluded_directory(directory: str, relative_path: str, mut run: Back
     let directory_entries = std.sys.Fs.list(directory)?
     directory_entries.sort_by { left, right => std.text.cmp(left.name, right.name) }
     for directory_entry in directory_entries {
-        report_progress_if_due(mut run, stats, index_text)?
+        report_progress_and_flush_running_index_if_due(mut run, stats, index_text)?
         if directory_entry.kind != .Dir {
             continue
         }
         let child_relative_path = join_path(relative_path, directory_entry.name)
         let child_path = join_path(directory, directory_entry.name)
-        if normalized_path(child_path) == normalized_path(run.destination) {
+        if normalized_path(child_path) == normalized_path(run.store.destination) {
             continue
         }
         if path_is_ignored(child_relative_path, true, run.filter_rules) {
