@@ -176,14 +176,86 @@ python3 tests-cross/run_cross_tests.py --blood ./ddb --node "node /path/to/ddb/d
 - uid/gid written empty (`::100644`, as Node does on Windows) — Blood's
   `Stat` does not expose them. Node's parser accepts this.
 - Restore does not restore mode/mtime/ownership, and does not skip
-  unchanged files. Node does both.
+  unchanged files. Node does both. Phase 4.
 - No incremental shortcut: every file is hashed every backup (Node reuses
-  the last index when mtime/ctime/size are unchanged).
+  the last index when mtime/ctime/size are unchanged). Phase 3.
 - Symlinks and special files are skipped (counted), as in Node.
-- No `list`/`clean`/`rm`/`cat`, no hash-v3/v4, no server/auth/remote.
+- No `list`/`clean`/`rm`/`cat` (phase 5), no server/auth/remote
+  (phase 6), no hash-v3/v4 (never).
 - `current` is a copy of the newest index, not a hard link.
 - Sizes are written in full; Node's `size|0` truncates above 2 GiB in the
   index (a Node bug this rewrite does not reproduce).
+
+## Roadmap
+
+Phase 1 (done): local `backup`/`restore`/`verify`, hash-v5 compatible,
+cross-tested against Node ddb in both directions. Foundations first,
+destructive commands last; every phase ends with the cross-implementation
+suite still passing.
+
+### Phase 2 — streaming + atomic blobs
+
+Stop reading whole files into memory. Blood's std has incremental
+SHA-256 (`std.crypto.Sha256`), chunked file IO (`Fs.read_some` /
+`Fs.write_all`) and a streaming gzip decoder for restore/verify — but no
+streaming gzip *encoder*; `std.compress.gzip.compress` takes the whole
+input. Options, in order of preference:
+
+1. Multi-member gzip: compress in ~1 MB chunks and concatenate the
+   members. Valid gzip that any reader should accept, negligible ratio
+   cost at that chunk size. Needs a spike first proving Node's zlib and
+   system gzip read it happily — hash-v5 compatibility is not negotiable.
+2. Write a streaming deflate encoder. Big and error-prone.
+3. File an upstream issue asking for a streaming encoder and wait.
+
+Streaming forces the right blob design anyway: the hash is only known at
+the end, so write to a temporary blob and rename it into place. That
+gives atomic blobs and cleaner abort behaviour for free — an interrupted
+backup leaves at most a temp file, never a truncated blob under a real
+hash name.
+
+### Phase 3 — incremental reuse + `--check-hash`
+
+Stop re-hashing unchanged files: reuse the previous index entry when
+size, mtime and ctime all match, as Node does, with Node's `c` verbose
+indicator and `--check-hash` to force re-hashing. One deliberate
+improvement on Node: Node trusts the index blindly, which is why it
+never self-heals a missing blob. Here, reuse the hash but still cheaply
+stat that the blob exists, and rewrite it if it does not — self-healing
+preserved at near-zero cost. A corrupt-but-present blob is still only
+caught by `--check-hash` or `verify`.
+
+### Phase 4 — restore fidelity
+
+Restore mtime (`std.sys.Fs.set_times`), skip files that are already
+unchanged at the destination, restore filtering by include/exclude
+pattern, and `--force` to restore to the original location. Mode restore
+is awkward: `std.sys.Fs` has no chmod, only Libc does, and Windows
+semantics differ — likely Unix-only best-effort. Ownership is probably
+never (uid/gid are not even recorded; see Known gaps).
+
+### Phase 5 — `list` / `cat` / verify-all, then `clean` / `rm`
+
+Read-only commands first: list sets and instances, `cat` a file out of a
+backup, and `verify` covering every set when `--set-name` is omitted.
+Then the only destructive operations in the tool: `clean` (prune blobs
+no index references) and `rm` (remove entries from an index, then prune
+newly-unreferenced blobs). Both dry-run by default, and only once
+verify-all is solid enough to trust the reference scan they depend on.
+
+### Phase 6 — server / remote
+
+Last, and biggest. `pkg/http` exists, but Blood's TLS is unaudited, and
+there is a real decision to make first: speak Node ddb's existing
+protocol so a Blood client works against a Node server (and vice versa),
+or design a clean protocol — which could fix the per-file round-trip
+cost noted in Node's TODO with batch has/put endpoints — and break
+compatibility deliberately. Not decided until the local core is done.
+
+### Never
+
+hash-v3/v4 stores, and hash-clash handling for the index `variant`
+field (kept only for backward compatibility, always `0`).
 
 ## Layout
 
