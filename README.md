@@ -208,11 +208,19 @@ input. Options, in order of preference:
 2. Write a streaming deflate encoder. Big and error-prone.
 3. File an upstream issue asking for a streaming encoder and wait.
 
-Streaming forces the right blob design anyway: the hash is only known at
-the end, so write to a temporary blob and rename it into place. That
-gives atomic blobs and cleaner abort behaviour for free — an interrupted
-backup leaves at most a temp file, never a truncated blob under a real
-hash name.
+Order of operations follows Node: hash first (streaming), check whether
+that hash already exists in the store, and only deflate if it does not.
+Hashing during deflate in a single pass would save a read, but would
+waste the deflate CPU and the temp-blob write on every file whose content
+is already stored — duplicates, moved files, anything deduped. A second
+read (usually from page cache) is cheaper than compressing something you
+then throw away.
+
+The deflate pass writes to a temporary blob and renames it into place,
+rather than Node's direct write to the final blob path. That gives
+atomic blobs and cleaner abort behaviour — an interrupted backup leaves
+at most a temp file, never a truncated blob under a real hash name (the
+Node bug the cross-tests found).
 
 ### Phase 3 — incremental reuse + `--check-hash`
 
