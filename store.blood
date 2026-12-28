@@ -129,7 +129,7 @@ pub fn chunk_length(file_size: u64, offset: u64, chunk_size: u64) -> u64 {
 // in-memory version exists so the member layout can be tested
 // directly. An empty input still gets one (empty) member, because a
 // zero-byte blob would not be valid gzip at all.
-priv fn compress_in_chunks(bytes: [u8], chunk_size: u64) -> Vec<u8> {
+priv fn deflate_in_chunks(bytes: [u8], chunk_size: u64) -> Vec<u8> {
     let compressed = std.bytes.Bytes.new()
     if bytes.is_empty() {
         compressed.push_bytes(std.compress.gzip.compress(bytes))
@@ -168,53 +168,55 @@ pub enum BlobOutcome {
     Good,
 }
 
-// Stream a blob through the gzip decoder a chunk at a time, hashing
-// what comes out. Good means present, valid gzip, exactly size
-// bytes, and the right hash; anything else present is Corrupt,
+// Inflate a blob, hashing what comes out. Good means present,
+// valid gzip, exactly size bytes, and the right hash; anything else present is Corrupt,
 // including a valid gzip of the wrong content. When output_path is
 // given the bytes are written to a temporary file beside it and
 // renamed into place only once the blob has proved good, so a
 // corrupt blob never leaves a partial file at the real path. The
 // temporary name is the output path plus a suffix the caller makes
 // unique per run, so concurrent restores do not share one.
-pub fn stream_blob(destination: str, hash: str, size: u64, chunk_size: u64, output_path: Option<str>, temp_suffix: str) -> BlobOutcome needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn inflate_blob(destination: str, hash: str, size: u64, chunk_size: u64, output_path: Option<str>, unique_suffix: str) -> BlobOutcome needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = blob_path(destination, hash, size)
     if !std.sys.Fs.exists(path)? {
         return .Missing
     }
-    let temp_path = ""
+    let partial_path = ""
     if output_path is .Some(wanted_path) {
-        temp_path = "$wanted_path.ddb-partial-$temp_suffix"
+        partial_path = "$wanted_path.ddb-partial-$unique_suffix"
     }
     // The inner function owns both open files and closes them on
     // every exit; only then is it safe to rename or remove the
     // temporary output, which Windows will not do while it is open.
-    let outcome = stream_blob_to_temp(path, hash, size, chunk_size, temp_path)?
+    let outcome = inflate_blob_to(path, hash, size, chunk_size, partial_path)?
     if outcome is .Good {
         if output_path is .Some(wanted_path) {
-            std.sys.Fs.rename(temp_path, wanted_path)?
+            std.sys.Fs.rename(partial_path, wanted_path)?
         }
         return .Good
     }
-    if !temp_path.is_empty() && std.sys.Fs.exists(temp_path)? {
-        std.sys.Fs.remove(temp_path)?
+    if !partial_path.is_empty() && std.sys.Fs.exists(partial_path)? {
+        std.sys.Fs.remove(partial_path)?
     }
     outcome
 }
 
-pub fn stream_blob_to_temp(path: str, hash: str, size: u64, chunk_size: u64, temp_path: str) -> BlobOutcome needs { std.sys.Fs } fails { std.sys.IoError } {
-    let blob_size = std.sys.Fs.stat(path)?.len
-    let blob_file = std.sys.Fs.open(path, .Read)?
+// Inflate the blob at blob_path, writing the result to output_path.
+// An empty output_path means check only: inflate and hash, write
+// nowhere.
+pub fn inflate_blob_to(blob_path: str, hash: str, size: u64, chunk_size: u64, output_path: str) -> BlobOutcome needs { std.sys.Fs } fails { std.sys.IoError } {
+    let blob_size = std.sys.Fs.stat(blob_path)?.len
+    let blob_file = std.sys.Fs.open(blob_path, .Read)?
     defer std.sys.Fs.close_quiet(move blob_file)
-    if temp_path.is_empty() {
-        return decode_blob(blob_file, .None, blob_size, hash, size, chunk_size)?
+    if output_path.is_empty() {
+        return inflate_open_blob(blob_file, .None, blob_size, hash, size, chunk_size)?
     }
-    let output_file = std.sys.Fs.open(temp_path, .Truncate)?
+    let output_file = std.sys.Fs.open(output_path, .Truncate)?
     let output_option: Option<std.os.Fd> = .Some(output_file)
-    decode_blob(blob_file, move output_option, blob_size, hash, size, chunk_size)?
+    inflate_open_blob(blob_file, move output_option, blob_size, hash, size, chunk_size)?
 }
 
-pub fn decode_blob(blob_file: std.os.Fd, move output_file: Option<std.os.Fd>, blob_size: u64, hash: str, size: u64, chunk_size: u64) -> BlobOutcome needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn inflate_open_blob(blob_file: std.os.Fd, move output_file: Option<std.os.Fd>, blob_size: u64, hash: str, size: u64, chunk_size: u64) -> BlobOutcome needs { std.sys.Fs } fails { std.sys.IoError } {
     defer close_output_file(move output_file)
     let decoder = std.compress.gzip.Decoder.new()
     let hasher = std.crypto.Sha256.new()
@@ -225,13 +227,13 @@ pub fn decode_blob(blob_file: std.os.Fd, move output_file: Option<std.os.Fd>, bl
         let length = chunk_length(blob_size, offset, chunk_size)
         let compressed_chunk = std.sys.Fs.read_exact_at(blob_file, offset, length)?
         offset += length
-        let decoded_chunk: Vec<u8> = []
-        let pushed = try decoder.push_bounded(compressed_chunk, chunk_size, mut decoded_chunk)
+        let inflated_chunk: Vec<u8> = []
+        let pushed = try decoder.push_bounded(compressed_chunk, chunk_size, mut inflated_chunk)
         if pushed is .Err(_) {
             corrupt = true
             continue
         }
-        bytes_out += take_decoded(decoded_chunk, mut hasher, output_file)?
+        bytes_out += hash_and_write_inflated(inflated_chunk, mut hasher, output_file)?
         if bytes_out > size {
             corrupt = true
             continue
@@ -241,14 +243,14 @@ pub fn decode_blob(blob_file: std.os.Fd, move output_file: Option<std.os.Fd>, bl
         // a full chunk.
         let draining = true
         while draining && !corrupt {
-            decoded_chunk.clear()
-            let drained = try decoder.push_bounded([], chunk_size, mut decoded_chunk)
+            inflated_chunk.clear()
+            let drained = try decoder.push_bounded([], chunk_size, mut inflated_chunk)
             if drained is .Err(_) {
                 corrupt = true
                 continue
             }
             let .Ok((_, drained_count)) = drained else { corrupt = true; continue }
-            bytes_out += take_decoded(decoded_chunk, mut hasher, output_file)?
+            bytes_out += hash_and_write_inflated(inflated_chunk, mut hasher, output_file)?
             if bytes_out > size {
                 corrupt = true
             }
@@ -258,14 +260,14 @@ pub fn decode_blob(blob_file: std.os.Fd, move output_file: Option<std.os.Fd>, bl
         }
     }
     while !corrupt && !decoder.is_finished() {
-        let decoded_chunk: Vec<u8> = []
-        let finished = try decoder.finish_bounded(chunk_size, mut decoded_chunk)
+        let inflated_chunk: Vec<u8> = []
+        let finished = try decoder.finish_bounded(chunk_size, mut inflated_chunk)
         if finished is .Err(_) {
             corrupt = true
             continue
         }
         let .Ok(finished_count) = finished else { corrupt = true; continue }
-        bytes_out += take_decoded(decoded_chunk, mut hasher, output_file)?
+        bytes_out += hash_and_write_inflated(inflated_chunk, mut hasher, output_file)?
         if bytes_out > size {
             corrupt = true
         }
@@ -286,20 +288,20 @@ pub fn close_output_file(move output_file: Option<std.os.Fd>) needs { std.sys.Fs
     }
 }
 
-// Hash one decoded chunk and write it out when restoring. Returns
+// Hash one inflated chunk and write it out when restoring. Returns
 // how many bytes it was, for the caller's running total.
-pub fn take_decoded(decoded_bytes: [u8], mut hasher: std.crypto.Sha256, output_file: Option<std.os.Fd>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
-    hasher.update(decoded_bytes)
+pub fn hash_and_write_inflated(inflated_bytes: [u8], mut hasher: std.crypto.Sha256, output_file: Option<std.os.Fd>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    hasher.update(inflated_bytes)
     if output_file is .Some(file) {
-        std.sys.Fs.write_all(file, decoded_bytes)?
+        std.sys.Fs.write_all(file, inflated_bytes)?
     }
-    decoded_bytes.len()
+    inflated_bytes.len()
 }
 
 // Store a file as a gzip blob, deflating in chunks. Returns true if
 // a blob was written. Hash first (the caller did), deflate only if
 // the store does not already have good content under that hash: an
-// existing blob is trusted only after streaming it back and checking
+// existing blob is trusted only after inflating it back and checking
 // its hash, so a corrupt leftover is rewritten instead of being
 // deduped against forever. The new blob is written to a temporary
 // name and renamed into place, so an interrupted backup leaves at
@@ -307,46 +309,46 @@ pub fn take_decoded(decoded_bytes: [u8], mut hasher: std.crypto.Sha256, output_f
 // The source is hashed again while deflating; if it changed under
 // us, the temp blob is dropped and the backup fails rather than
 // storing content that does not match its hash.
-pub fn put_blob_file(destination: str, source_path: str, hash: str, size: u64, chunk_size: u64, temp_suffix: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+pub fn put_blob_file(destination: str, source_path: str, hash: str, size: u64, chunk_size: u64, unique_suffix: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let path = blob_path(destination, hash, size)
     if std.sys.Fs.exists(path)? {
-        let existing = stream_blob(destination, hash, size, chunk_size, .None, temp_suffix)?
+        let existing = inflate_blob(destination, hash, size, chunk_size, .None, unique_suffix)?
         if existing is .Good {
             return false
         }
     }
     std.sys.Fs.make_dir_all(blob_dir(destination, hash))?
-    let temp_path = "$path.ddb-partial-$temp_suffix"
+    let partial_path = "$path.ddb-partial-$unique_suffix"
     // The inner function owns both open files and closes them on
     // every exit; only then is it safe to rename or remove the
     // temporary blob, which Windows will not do while it is open.
-    let written_hash = write_temp_blob(source_path, temp_path, size, chunk_size)?
+    let written_hash = deflate_file_into(source_path, partial_path, size, chunk_size)?
     if written_hash != hash {
-        std.sys.Fs.remove(temp_path)?
+        std.sys.Fs.remove(partial_path)?
         fail std.Malformed { at: 0 }
     }
-    std.sys.Fs.rename(temp_path, path)?
+    std.sys.Fs.rename(partial_path, path)?
     true
 }
 
-// Deflate the first size bytes of source_path into temp_path, one
+// Deflate the first size bytes of source_path into blob_path, one
 // gzip member per chunk, returning the hash of what was actually
 // read so the caller can spot a source that changed mid-backup.
-pub fn write_temp_blob(source_path: str, temp_path: str, size: u64, chunk_size: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn deflate_file_into(source_path: str, blob_path: str, size: u64, chunk_size: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let source_file = std.sys.Fs.open(source_path, .Read)?
     defer std.sys.Fs.close_quiet(move source_file)
-    let temp_file = std.sys.Fs.open(temp_path, .Truncate)?
-    defer std.sys.Fs.close_quiet(move temp_file)
+    let blob_file = std.sys.Fs.open(blob_path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move blob_file)
     let hasher = std.crypto.Sha256.new()
     if size == 0 {
-        std.sys.Fs.write_all(temp_file, std.compress.gzip.compress([]))?
+        std.sys.Fs.write_all(blob_file, std.compress.gzip.compress([]))?
     }
     let offset: u64 = 0
     while offset < size {
         let length = chunk_length(size, offset, chunk_size)
         let chunk = std.sys.Fs.read_exact_at(source_file, offset, length)?
         hasher.update(chunk)
-        std.sys.Fs.write_all(temp_file, std.compress.gzip.compress(chunk))?
+        std.sys.Fs.write_all(blob_file, std.compress.gzip.compress(chunk))?
         offset += length
     }
     digest_hex(hasher.finish())
@@ -366,14 +368,14 @@ test "gzip roundtrip" {
 
 test "chunked gzip roundtrip" {
     let original_bytes = std.bytes.of_str("hello hello hello world world world")
-    let compressed_bytes = compress_in_chunks(original_bytes, 4)
+    let compressed_bytes = deflate_in_chunks(original_bytes, 4)
     let decompressed_bytes = std.compress.gzip.decompress(compressed_bytes, original_bytes.len())?
     assert decompressed_bytes == original_bytes
     // Each chunk is its own member, concatenated.
     let expected_bytes = std.bytes.Bytes.new()
     expected_bytes.push_bytes(std.compress.gzip.compress(std.bytes.of_str("hell")))
     expected_bytes.push_bytes(std.compress.gzip.compress(std.bytes.of_str("o he")))
-    assert compress_in_chunks(std.bytes.of_str("hello he"), 4) == expected_bytes.view_of()
+    assert deflate_in_chunks(std.bytes.of_str("hello he"), 4) == expected_bytes.view_of()
 }
 
 test "chunked gzip exact boundary and empty" {
@@ -383,13 +385,13 @@ test "chunked gzip exact boundary and empty" {
     let expected_bytes = std.bytes.Bytes.new()
     expected_bytes.push_bytes(std.compress.gzip.compress(std.bytes.of_str("1234")))
     expected_bytes.push_bytes(std.compress.gzip.compress(std.bytes.of_str("5678")))
-    assert compress_in_chunks(boundary_bytes, 4) == expected_bytes.view_of()
+    assert deflate_in_chunks(boundary_bytes, 4) == expected_bytes.view_of()
     assert chunk_length(8, 8, 4) == 0
     assert chunk_length(8, 6, 4) == 2
     assert chunk_length(0, 0, 4) == 0
     // Empty input is one empty member, not zero bytes.
-    assert compress_in_chunks([], 4) == std.compress.gzip.compress([])
-    let decompressed_empty = std.compress.gzip.decompress(compress_in_chunks([], 4), 1)?
+    assert deflate_in_chunks([], 4) == std.compress.gzip.compress([])
+    let decompressed_empty = std.compress.gzip.decompress(deflate_in_chunks([], 4), 1)?
     assert decompressed_empty.is_empty()
 }
 

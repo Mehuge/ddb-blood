@@ -39,7 +39,7 @@ pub struct BackupRun {
     pub chunk_size: u64
     // Makes temporary blob names unique to this run, so concurrent
     // backups storing the same content do not share one temp file.
-    pub temp_suffix: str
+    pub unique_suffix: str
     pub started_at: u64
     pub last_progress_report_at: u64
     pub last_index_flush_at: u64
@@ -87,7 +87,7 @@ pub fn backup(source_dir: str, destination: str, set_name: str, move filter_rule
         previous_backup_time: previous_backup_time,
         previous_entries: previous_entries,
         chunk_size: chunk_size,
-        temp_suffix: "${instance_stamp(std.sys.Clock.wall())}-$started_at",
+        unique_suffix: "${instance_stamp(std.sys.Clock.wall())}-$started_at",
         started_at: started_at,
         last_progress_report_at: started_at,
         // Zero, so the first progress report also flushes the running
@@ -202,7 +202,7 @@ pub fn backup_file(file_path: str, relative_path: str, mut run: BackupRun, mut s
     // store does not already have this content, so duplicates and
     // unchanged files cost a hash and nothing more.
     let content_hash = hash_file(file_path, file_size, run.chunk_size)?
-    let newly_stored = put_blob_file(run.destination, file_path, content_hash, file_size, run.chunk_size, run.temp_suffix)?
+    let newly_stored = put_blob_file(run.destination, file_path, content_hash, file_size, run.chunk_size, run.unique_suffix)?
     stats.files += 1
     stats.bytes += file_size
     if newly_stored {

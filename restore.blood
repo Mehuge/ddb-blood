@@ -46,7 +46,7 @@ pub fn restore(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sy
     let .Some(chunk_size) = require_store(options.destination, false)? else { return 1 }
     let index = read_index(options.destination, options.set_name, options.when)?
     std.sys.Fs.make_dir_all(options.output_dir)?
-    let temp_suffix = "${instance_stamp(std.sys.Clock.wall())}"
+    let unique_suffix = "${instance_stamp(std.sys.Clock.wall())}"
     let restored_count: u64 = 0
     let corrupt_count: u64 = 0
     for entry in index.entries {
@@ -64,10 +64,10 @@ pub fn restore(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sy
         if !parent.is_empty() {
             std.sys.Fs.make_dir_all(join_path(options.output_dir, parent))?
         }
-        // Streams to a temporary file beside the target and renames
+        // Inflates via a temporary file beside the target, renamed
         // into place only if the blob hashes correctly, so a corrupt
         // blob leaves no partial file behind.
-        let blob_outcome = stream_blob(options.destination, entry.hash, entry.size, chunk_size, .Some(join_path(options.output_dir, entry.path)), temp_suffix)?
+        let blob_outcome = inflate_blob(options.destination, entry.hash, entry.size, chunk_size, .Some(join_path(options.output_dir, entry.path)), unique_suffix)?
         if blob_outcome is .Good {
             restored_count += 1
             continue
@@ -98,7 +98,7 @@ pub fn verify(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys
         if entry.kind != "F" {
             continue
         }
-        let checked_blob = stream_blob(options.destination, entry.hash, entry.size, chunk_size, .None, "")?
+        let checked_blob = inflate_blob(options.destination, entry.hash, entry.size, chunk_size, .None, "")?
         if checked_blob is .Good {
             if options.verbose {
                 std.sys.Stdio.write_out("OK ${entry.hash} ${entry.variant} ${entry.size} ${entry.path}\n")?
