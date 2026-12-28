@@ -1,7 +1,8 @@
 # ddb in Blood — phases 1–2
 
 A rewrite (not a line-by-line port) of [Mehuge/ddb](https://github.com/mehuge/ddb)
-in the [Blood](https://github.com/anomalyco/blood) language, binary compatible
+— the original ddb, written in Node.js ("Node ddb" below) — in the
+[Blood](https://github.com/anomalyco/blood) language, binary compatible
 with the **hash-v5** store format. So far it is the sync local core only:
 `backup`, `restore`, `verify`, all streaming (phase 2). No server, no
 auth, no remote.
@@ -30,10 +31,10 @@ Options: `--set-name NAME` (default `default`), `--when current|STAMP`
 interleaved in argument order), `--deep-scan`, `--verbose` and
 `--terse` (backup only; `--verbose` also works on verify/restore, below).
 
-Include/exclude patterns follow Node's `filter.js`: rules are
+Include/exclude patterns follow Node ddb's `filter.js`: rules are
 evaluated in order, the last matching rule wins, and anything
 unmatched is included. Exclude and include work the same way, and
-every pattern is anchored at the source root. (Node's manual says a
+every pattern is anchored at the source root. (Node ddb's manual says a
 bare name matches at any depth; ruled on 2026-12-27 that the
 manual is wrong and the code is right.)
 
@@ -56,18 +57,18 @@ expand it; `**\.git` also works). Likewise
 `--exclude '**/*.log' --include keep.log` drops logs everywhere
 except `keep.log`.
 
-Like Node, an excluded folder is pruned, so a later `--include`
+Like Node ddb, an excluded folder is pruned, so a later `--include`
 beneath it is never seen — unless `--deep-scan` is given, which scans
 excluded folders for subfolders a later rule re-includes (files
-sitting directly in an excluded folder are not rescued, as in Node).
-Deviations from Node's `filter.js`: it builds a regex, so `?`, `[ ]`,
+sitting directly in an excluded folder are not rescued, as in Node ddb).
+Deviations from Node ddb's `filter.js`: it builds a regex, so `?`, `[ ]`,
 `+` act as regex syntax there; here they are literal, and `**` inside
 a component (`a**b`) behaves like `*`. Matching is by whole component
-where Node's prefix regex is not: Node's `.git` also matches a root
+where Node ddb's prefix regex is not: Node ddb's `.git` also matches a root
 `.gitignore`, and `*.log` also matches `a.log.txt`; here neither does.
 
 `--verbose` lists every directory and file backed up on stdout, with
-Node's two-character indicator and the full path:
+Node ddb's two-character indicator and the full path:
 
 ```
 a- /home/user/Documents
@@ -83,7 +84,7 @@ previous index). Second character: `+` blob newly stored, `=` blob
 already in the store, `-` nothing stored (unchanged files, and
 directories always). Excluded and skipped entries are not listed.
 A brand-new directory in a later backup shows `--`, not `a-`; that
-is Node's behaviour, kept as-is. Node's `c` (unchanged file
+is Node ddb's behaviour, kept as-is. Node ddb's `c` (unchanged file
 re-hashed under `--check-hash`) is not implemented. The indicators
 are reporting only: every file is still hashed and its blob
 verified, so a missing or corrupt blob for an unchanged file is
@@ -93,11 +94,11 @@ was newly stored, in the same format, and is overridden by
 since verbose already lists everything and terse means minimal
 output; the start line (stderr) is suppressed under `--terse` only.
 
-`verify --verbose` lists each file checked on stdout, as Node does:
+`verify --verbose` lists each file checked on stdout, as Node ddb does:
 a `SOURCE <root>` line, then `OK <hash> <variant> <size> <path>` per
 file (problems print `MISSING`/`CORRUPT` in the same shape, on stderr,
 and verify still exits non-zero). `restore --verbose` prints each
-directory and file path as it is restored, also as Node does.
+directory and file path as it is restored, also as Node ddb does.
 
 Backup prints a start line and a progress line about once a second
 (files/folders/bytes/stored/skipped) to stderr, and writes
@@ -107,19 +108,19 @@ it got. Ctrl-C is safe: blobs already stored are deduped on the rerun,
 and a corrupt leftover blob is detected and rewritten. A destination
 inside the source is skipped rather than backed up into itself.
 
-## hash-v5 format, as verified from the Node source (@ 8e0d770)
+## hash-v5 format, as verified from the Node ddb source (@ 8e0d770)
 
 Evidence: `lib/hash-filesystem-v5.js`, `lib/backup-log.js`,
 `lib/local-backup.js`, `lib/backup-source.js`, `lib/fs.js` in Mehuge/ddb.
 
 - Destination layout: `config.json`, `files.db/`, `backups/`.
 - `config.json`: `{"version":1,"fstype":"hash-v5","saved":"<ISO-8601 ms UTC>"}`
-  (Node's `JSON.stringify(config, '  ')` ignores the string replacer, so it
-  is compact JSON.) Stores created here add `"chunkSize":1048576` — the
+  (`JSON.stringify(config, '  ')` in the original ignores the string
+  replacer, so it is compact JSON.) Stores created here add `"chunkSize":1048576` — the
   streaming chunk size in bytes, editable per destination (1024 to
-  64 MiB; absent means the 1 MiB default). Node only checks `fstype`
+  64 MiB; absent means the 1 MiB default). Node ddb only checks `fstype`
   and preserves unknown fields when it rewrites the config, verified
-  by backing up into a Blood-created store with Node and back.
+  by backing up into a Blood-created store with Node ddb and back.
 - Blob path: `files.db/aa/bb/<hash[4..]>.<size>` where `aa`/`bb` are the
   first 4 hex digits of the file's SHA-256 (lowercase hex, whole file) and
   `size` is the uncompressed byte count. Variant was originally for hash clashes; dropped as expensive and unnecessary, kept in the index only for backward compatibility (index variant
@@ -131,7 +132,7 @@ Evidence: `lib/hash-filesystem-v5.js`, `lib/backup-log.js`,
   still one valid gzip stream (RFC 1952), read happily by Node's zlib,
   system gzip and Blood's decoder, at about 0.1% of blob size.
 - Instance index: `backups/<setname>.<when>` where `when` is `running`,
-  `current` (hard link to newest in Node; a copy here), or a timestamp
+  `current` (hard link to newest in Node ddb; a copy here), or a timestamp
   stamp `YYYYMMDDTHHMMSSmmmZ` (ISO with `-`, `:` and `.` removed).
 - Index lines (format V2):
   ```
@@ -153,22 +154,23 @@ Evidence: `lib/hash-filesystem-v5.js`, `lib/backup-log.js`,
   random file, directory with a space in its name, excluded `*.log`.
   Second backup stored 0 new blobs.
 - Independent fixture: a hash-v5 store built by hand with system
-  `gzip` + `sha256sum` and a Node-style index line (`501:20:100644`)
+  `gzip` + `sha256sum` and a Node ddb-style index line (`501:20:100644`)
   verifies and restores correctly in Blood.
 - Blood-written index parsed by an independent reimplementation of
-  Node `BackupLog.parse` logic; Blood blob decompressed by system gzip;
+  Node ddb's `BackupLog.parse` logic; Blood blob decompressed by system gzip;
   hash matches `sha256sum`.
 - Corrupt blob: `verify` prints `CORRUPT ...` and exits 1.
 
 **Golden test run 2026-12-27:** the cross-implementation suite in
 `tests-cross/` (see its README) ran Node ddb and Blood ddb against
-each other on Muse's VM. It immediately found a real bug — Node
+each other on Muse's VM. It immediately found a real bug — Node ddb
 writes the directory's stat size in `D` index lines and Blood's
 parser rejected non-zero directory sizes, so Blood could not read a
-Node store. Fixed, with a unit test. Result after the fix: 32
-passed, 3 expected failures (known Node divergences: no self-heal
-of missing/truncated blobs), 0 failed — including Node store → Blood verify/restore and
-Blood store → Node verify/restore, basic and large files.
+Node ddb store. Fixed, with a unit test. Result after the fix: 32
+passed, 3 expected failures (known Node ddb divergences: no self-heal
+of missing/truncated blobs), 0 failed — including Node ddb store →
+Blood verify/restore and Blood store → Node ddb verify/restore,
+basic and large files.
 
 Run it yourself:
 
@@ -179,18 +181,18 @@ python3 tests-cross/run_cross_tests.py --blood ./ddb --node "node /path/to/ddb/d
 
 ## Known gaps vs Node ddb
 
-- uid/gid written empty (`::100644`, as Node does on Windows) — Blood's
-  `Stat` does not expose them. Node's parser accepts this.
+- uid/gid written empty (`::100644`, as Node ddb does on Windows) — Blood's
+  `Stat` does not expose them. Node ddb's parser accepts this.
 - Restore does not restore mode/mtime/ownership, and does not skip
-  unchanged files. Node does both. Phase 4.
-- No incremental shortcut: every file is hashed every backup (Node reuses
+  unchanged files. Node ddb does both. Phase 4.
+- No incremental shortcut: every file is hashed every backup (Node ddb reuses
   the last index when mtime/ctime/size are unchanged). Phase 3.
-- Symlinks and special files are skipped (counted), as in Node.
+- Symlinks and special files are skipped (counted), as in Node ddb.
 - No `list`/`clean`/`rm`/`cat` (phase 5), no server/auth/remote
   (phase 6), no hash-v3/v4 (never).
 - `current` is a copy of the newest index, not a hard link.
-- Sizes are written in full; Node's `size|0` truncates above 2 GiB in the
-  index (a Node bug this rewrite does not reproduce).
+- Sizes are written in full; Node ddb's `size|0` truncates above 2 GiB in the
+  index (a Node ddb bug this rewrite does not reproduce).
 
 ## Roadmap
 
@@ -209,7 +211,7 @@ works in chunks (1 MiB by default, `chunkSize` in config.json): each
 chunk becomes its own gzip member and the members are concatenated
 into a temporary blob, renamed into place when complete. An
 interrupted backup leaves at most a temp file, never a truncated
-blob under a real hash name (the Node bug the cross-tests found).
+blob under a real hash name (the Node ddb bug the cross-tests found).
 The source is hashed again while deflating, so a file that changes
 mid-backup fails the backup instead of storing content that does not
 match its hash. Restore and verify stream through the gzip decoder
@@ -219,15 +221,15 @@ no partial file behind.
 
 Measured on the VM: backing up a 60 MiB file peaked at about 11 MiB
 of memory. Cross-suite after the change: 35 passed, 2 expected
-failures (known Node divergences), 0 failed, including 3 MiB files
+failures (known Node ddb divergences), 0 failed, including 3 MiB files
 crossing in both directions.
 
 ### Phase 3 — incremental reuse + `--check-hash`
 
 Stop re-hashing unchanged files: reuse the previous index entry when
-size, mtime and ctime all match, as Node does, with Node's `c` verbose
+size, mtime and ctime all match, as Node ddb does, with Node ddb's `c` verbose
 indicator and `--check-hash` to force re-hashing. One deliberate
-improvement on Node: Node trusts the index blindly, which is why it
+improvement on Node ddb: it trusts the index blindly, which is why it
 never self-heals a missing blob. Here, reuse the hash but still cheaply
 stat that the blob exists, and rewrite it if it does not — self-healing
 preserved at near-zero cost. A corrupt-but-present blob is still only
@@ -255,9 +257,9 @@ verify-all is solid enough to trust the reference scan they depend on.
 
 Last, and biggest. `pkg/http` exists, but Blood's TLS is unaudited, and
 there is a real decision to make first: speak Node ddb's existing
-protocol so a Blood client works against a Node server (and vice versa),
+protocol so a Blood client works against a Node ddb server (and vice versa),
 or design a clean protocol — which could fix the per-file round-trip
-cost noted in Node's TODO with batch has/put endpoints — and break
+cost noted in Node ddb's TODO with batch has/put endpoints — and break
 compatibility deliberately. Not decided until the local core is done.
 
 ### Never
