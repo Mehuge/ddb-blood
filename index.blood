@@ -7,6 +7,13 @@ namespace ddb_blood
 // does this one. Blood writes 0.
 pub struct Entry {
     pub kind: str
+    // Owner ids as written in the index. Blood does not record them
+    // (its Stat does not expose them), so entries it writes have
+    // both empty and format as "::mode", as Node ddb does on
+    // Windows; entries parsed from a Node-written index keep theirs
+    // so list can print them.
+    pub uid: str = ""
+    pub gid: str = ""
     pub mode: str
     pub ctime: str
     pub mtime: str
@@ -18,7 +25,7 @@ pub struct Entry {
 
 pub fn format_entry(entry: Entry) -> str {
     let quoted_path = std.json.encode(entry.path)
-    "${entry.kind} ::${entry.mode} ${entry.ctime} ${entry.mtime} - ${entry.size} ${entry.hash} ${entry.variant} $quoted_path"
+    "${entry.kind} ${entry.uid}:${entry.gid}:${entry.mode} ${entry.ctime} ${entry.mtime} - ${entry.size} ${entry.hash} ${entry.variant} $quoted_path"
 }
 
 pub fn append_entry(mut index_text: str, entry: Entry) {
@@ -47,7 +54,7 @@ pub fn parse_entry(line: str) -> Option<Entry> {
     if !is_iso_timestamp(ctime) || !is_iso_timestamp(mtime) {
         return .None
     }
-    let mode = mode_part(owner_mode)
+    let (uid, gid, mode) = owner_mode_parts(owner_mode)
     if !is_octal_mode(mode) {
         return .None
     }
@@ -70,6 +77,8 @@ pub fn parse_entry(line: str) -> Option<Entry> {
         }
         return .Some(Entry {
             kind: kind,
+            uid: uid,
+            gid: gid,
             mode: mode,
             ctime: ctime,
             mtime: mtime,
@@ -138,11 +147,16 @@ pub fn is_safe_relative_path(path: str, allow_empty: bool) -> bool {
     true
 }
 
-// The mode is the last field of the "uid:gid:mode" token. Blood writes
-// "::mode" because uid/gid are not recorded yet (see README gaps).
-pub fn mode_part(owner_mode_token: str) -> str {
+// Split the "uid:gid:mode" token. Blood writes "::mode" because
+// uid/gid are not recorded (see README gaps), so both come back
+// empty for its own indexes; a token with no colons at all is all
+// mode, with empty owners.
+pub fn owner_mode_parts(owner_mode_token: str) -> (str, str, str) {
     let fields = owner_mode_token.split(":")
-    fields[fields.len() - 1].clone()
+    if fields.len() >= 3 {
+        return (fields[0].clone(), fields[1].clone(), fields[fields.len() - 1].clone())
+    }
+    ("", "", fields[fields.len() - 1].clone())
 }
 
 test "entry roundtrip" {
@@ -174,7 +188,10 @@ test "parse node-style line with uid gid" {
     let line = "F 501:20:100644 2026-12-27T10:00:00.000Z 2026-12-27T10:00:00.000Z - 5 $hash 0 \"x.txt\""
     let .Some(parsed_entry) = parse_entry(line) else { assert false }
     assert parsed_entry.kind == "F"
+    assert parsed_entry.uid == "501"
+    assert parsed_entry.gid == "20"
     assert parsed_entry.mode == "100644"
+    assert format_entry(parsed_entry) == line
     assert parsed_entry.size == 5
     assert parsed_entry.hash == hash
     assert parsed_entry.variant == 0

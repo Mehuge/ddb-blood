@@ -186,7 +186,7 @@ pub enum BlobOutcome {
 // corrupt blob never leaves a partial file at the real path. The
 // temporary name is the output path plus a suffix the caller makes
 // unique per run, so concurrent restores do not share one.
-pub fn inflate_blob(store: Store, hash: str, size: u64, output_path: Option<str>, unique_suffix: str) -> BlobOutcome needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn inflate_blob(store: Store, hash: str, size: u64, output_path: Option<str>, unique_suffix: str) -> BlobOutcome needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let path = blob_path(store.destination, hash, size)
     if !std.sys.Fs.exists(path)? {
         return .Missing
@@ -211,23 +211,46 @@ pub fn inflate_blob(store: Store, hash: str, size: u64, output_path: Option<str>
     outcome
 }
 
+// Where inflated bytes go: nowhere (check only), a file (restore),
+// or standard output (cat). Hashing happens in every case, so cat
+// can report a corrupt blob even though its bytes have already
+// streamed past.
+pub enum InflatedOutput {
+    Nowhere,
+    File(std.os.Fd),
+    Stdout,
+}
+
 // Inflate the blob at blob_path, writing the result to output_path.
 // An empty output_path means check only: inflate and hash, write
 // nowhere.
-pub fn inflate_blob_to(blob_path: str, hash: str, size: u64, chunk_size: u64, output_path: str) -> BlobOutcome needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn inflate_blob_to(blob_path: str, hash: str, size: u64, chunk_size: u64, output_path: str) -> BlobOutcome needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let blob_size = std.sys.Fs.stat(blob_path)?.len
     let blob_file = std.sys.Fs.open(blob_path, .Read)?
     defer std.sys.Fs.close_quiet(move blob_file)
     if output_path.is_empty() {
-        return inflate_open_blob(blob_file, .None, blob_size, hash, size, chunk_size)?
+        return inflate_open_blob(blob_file, .Nowhere, blob_size, hash, size, chunk_size)?
     }
     let output_file = std.sys.Fs.open(output_path, .Truncate)?
-    let output_option: Option<std.os.Fd> = .Some(output_file)
-    inflate_open_blob(blob_file, move output_option, blob_size, hash, size, chunk_size)?
+    inflate_open_blob(blob_file, .File(output_file), blob_size, hash, size, chunk_size)?
 }
 
-pub fn inflate_open_blob(blob_file: std.os.Fd, move output_file: Option<std.os.Fd>, blob_size: u64, hash: str, size: u64, chunk_size: u64) -> BlobOutcome needs { std.sys.Fs } fails { std.sys.IoError } {
-    defer close_output_file(move output_file)
+// Inflate a blob straight to standard output, binary-safe, hashing
+// as it goes. Missing means no such blob (nothing was written);
+// Corrupt means the bytes written cannot be trusted.
+pub fn inflate_blob_to_stdout(store: Store, hash: str, size: u64) -> BlobOutcome needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let path = blob_path(store.destination, hash, size)
+    if !std.sys.Fs.exists(path)? {
+        return .Missing
+    }
+    let blob_size = std.sys.Fs.stat(path)?.len
+    let blob_file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move blob_file)
+    inflate_open_blob(blob_file, .Stdout, blob_size, hash, size, store.chunk_size)?
+}
+
+pub fn inflate_open_blob(blob_file: std.os.Fd, move output: InflatedOutput, blob_size: u64, hash: str, size: u64, chunk_size: u64) -> BlobOutcome needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    defer close_output(move output)
     let decoder = std.compress.gzip.Decoder.new()
     let hasher = std.crypto.Sha256.new()
     let bytes_out: u64 = 0
@@ -243,7 +266,7 @@ pub fn inflate_open_blob(blob_file: std.os.Fd, move output_file: Option<std.os.F
             corrupt = true
             continue
         }
-        bytes_out += hash_and_write_inflated(inflated_chunk, mut hasher, output_file)?
+        bytes_out += hash_and_write_inflated(inflated_chunk, mut hasher, output)?
         if bytes_out > size {
             corrupt = true
             continue
@@ -260,7 +283,7 @@ pub fn inflate_open_blob(blob_file: std.os.Fd, move output_file: Option<std.os.F
                 continue
             }
             let .Ok((_, drained_count)) = drained else { corrupt = true; continue }
-            bytes_out += hash_and_write_inflated(inflated_chunk, mut hasher, output_file)?
+            bytes_out += hash_and_write_inflated(inflated_chunk, mut hasher, output)?
             if bytes_out > size {
                 corrupt = true
             }
@@ -277,7 +300,7 @@ pub fn inflate_open_blob(blob_file: std.os.Fd, move output_file: Option<std.os.F
             continue
         }
         let .Ok(finished_count) = finished else { corrupt = true; continue }
-        bytes_out += hash_and_write_inflated(inflated_chunk, mut hasher, output_file)?
+        bytes_out += hash_and_write_inflated(inflated_chunk, mut hasher, output)?
         if bytes_out > size {
             corrupt = true
         }
@@ -291,19 +314,22 @@ pub fn inflate_open_blob(blob_file: std.os.Fd, move output_file: Option<std.os.F
     .Good
 }
 
-pub fn close_output_file(move output_file: Option<std.os.Fd>) needs { std.sys.Fs } {
-    match move output_file {
-        .Some(file) => std.sys.Fs.close_quiet(move file),
-        .None => (),
+pub fn close_output(move output: InflatedOutput) needs { std.sys.Fs } {
+    match move output {
+        .File(file) => std.sys.Fs.close_quiet(move file),
+        .Nowhere => (),
+        .Stdout => (),
     }
 }
 
 // Hash one inflated chunk and write it out when restoring. Returns
 // how many bytes it was, for the caller's running total.
-pub fn hash_and_write_inflated(inflated_bytes: [u8], mut hasher: std.crypto.Sha256, output_file: Option<std.os.Fd>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn hash_and_write_inflated(inflated_bytes: [u8], mut hasher: std.crypto.Sha256, output: InflatedOutput) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     hasher.update(inflated_bytes)
-    if output_file is .Some(file) {
-        std.sys.Fs.write_all(file, inflated_bytes)?
+    match output {
+        .File(file) => std.sys.Fs.write_all(file, inflated_bytes)?,
+        .Stdout => std.sys.Stdio.write_out(inflated_bytes)?,
+        .Nowhere => (),
     }
     inflated_bytes.len()
 }
@@ -320,7 +346,7 @@ pub fn hash_and_write_inflated(inflated_bytes: [u8], mut hasher: std.crypto.Sha2
 // again while deflating; if it changed under us, the temp blob is
 // dropped and the backup fails rather than storing content that
 // does not match its hash.
-pub fn put_blob_file_reporting_newly_stored(store: Store, source_path: str, hash: str, size: u64, unique_suffix: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+pub fn put_blob_file_reporting_newly_stored(store: Store, source_path: str, hash: str, size: u64, unique_suffix: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let path = blob_path(store.destination, hash, size)
     if std.sys.Fs.exists(path)? {
         let existing = inflate_blob(store, hash, size, .None, unique_suffix)?

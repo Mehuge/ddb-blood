@@ -1,12 +1,15 @@
-# ddb in Blood — phases 1–4
+# ddb in Blood — phases 1–5 (read-only half)
 
 A rewrite (not a line-by-line port) of [Mehuge/ddb](https://github.com/mehuge/ddb)
 — the original ddb, written in Node.js ("Node ddb" below) — in the
 [Blood](https://github.com/anomalyco/blood) language, binary compatible
 with the **hash-v5** store format. So far it is the sync local core only:
-`backup`, `restore`, `verify`, all streaming (phase 2), with
-incremental reuse of unchanged files (phase 3) and restore
-fidelity — mode, mtime, skip-unchanged, `--force` (phase 4).
+`backup`, `restore`, `verify`, `list`, `cat`, all streaming
+(phase 2), with incremental reuse of unchanged files (phase 3),
+restore fidelity — mode, mtime, skip-unchanged, `--force`
+(phase 4) — and read-only inspection: list sets/instances/files,
+cat a file out of a backup, whole-store fsck (phase 5 read-only;
+`clean`/`rm` are still to come).
 No server, no
 auth, no remote.
 
@@ -25,16 +28,20 @@ blood test
 blood check
 blood lint
 blood run -- backup  /tmp/ddb-dest --source ~/Documents --exclude '*.log'
+blood run -- list    /tmp/ddb-dest
 blood run -- verify  /tmp/ddb-dest
 blood run -- restore /tmp/ddb-dest --output /tmp/ddb-out
 ```
 
-Options: `--set-name NAME` (default `default`), `--when current|STAMP`
-(restore/verify), `--exclude PATTERN` / `--include PATTERN` (repeatable,
-interleaved in argument order; backup and restore), `--deep-scan`,
-`--check-hash`, `--force` (restore, below), `--verbose` and
-`--terse` (backup only; `--verbose` also works on verify/restore,
-below).
+Options: `--set-name NAME`, `--when current|STAMP`
+(restore/verify/list/cat), `--exclude PATTERN` / `--include PATTERN`
+(repeatable, interleaved in argument order; backup, restore and
+list), `--deep-scan`, `--check-hash`, `--force` (restore, below),
+`--verbose` and `--terse` (backup only; `--verbose` also works on
+verify/restore, below). Which set/instance a command acts on when
+the flags are omitted differs by command — see verify below;
+backup, restore and cat default to set `default`, instance
+`current`, and list defaults to every set.
 
 Include/exclude patterns follow Node ddb's `filter.js`: rules are
 evaluated in order, the last matching rule wins, and anything
@@ -112,6 +119,60 @@ a `SOURCE <root>` line, then `OK <hash> <variant> <size> <path>` per
 file (problems print `MISSING`/`CORRUPT` in the same shape, on stderr,
 and verify still exits non-zero). `restore --verbose` prints each
 directory and file path as it is restored, also as Node ddb does.
+
+Which instances `verify` checks depends on which flags are given —
+absent is not the same as given-the-default:
+
+| Invocation | Checks |
+|---|---|
+| `verify DEST` | Whole store (fsck, below) |
+| `verify DEST --set-name foo` | foo's current instance |
+| `verify DEST --set-name foo --when STAMP` | foo at that instance |
+| `verify DEST --when current` | Every set's current instance |
+| `verify DEST --when STAMP` | Every set with an instance at that stamp |
+
+The last two rows are a deliberate difference from Node ddb, which
+branches on setname alone and silently ignores `--when` without
+it, fscking the whole store instead. A `--when` no set matches is
+an error (exit 1), not silent success. Multi-set verify labels
+each section `Backup Set: <name> (<when>)`. Note the behaviour
+change from earlier phases: bare `verify DEST` used to check the
+default set's current instance and now fscks the whole store, as
+Node ddb does.
+
+The fsck inflates and hash-checks every blob a timestamped index
+references (once, however many indexes reference it), reports
+blobs no index references as `ORPHANED <hash>.0.<size>`, absent
+ones as `MISSING`, corrupt ones as `DAMAGED`, and ends with Node
+ddb's totals line: `Total N Verified N Orphaned N Damaged N
+Missing N`. Orphaned alone exits 0 (pruning them is `clean`'s
+job, still to come); damaged or missing exits 1, where Node ddb
+exits 0. A `running` index refuses the fsck rather than racing a
+backup in progress, as in Node ddb. Files under `files.db` that
+are not well-formed blob paths (leftover temp files) report as
+orphaned by their relative path.
+
+`list DEST` prints one summary line per timestamped instance,
+grouped under `Backup Set: <name>` headers, in Node ddb's format:
+`<instance time> <files> files <MB> MB took <seconds> seconds`,
+from the index stats. `--set-name` restricts to one set (no
+header). `list DEST --when current|STAMP` lists that instance's
+files instead — `<mtime> <uid>:<gid> <mode> <size> <path>`, owners
+not recorded printing as `-:-` — honouring
+`--exclude`/`--include`; with no `--set-name` it lists every
+set's matching instance (Node ddb stops after the first set).
+No matching instance, or a `--set-name` that does not exist, is
+an error (exit 1).
+
+`cat DEST [--set-name NAME] [--when current|STAMP] PATH...`
+streams exact index paths to stdout in argument order,
+binary-safe, hash-checked while streaming. A path not in the
+index, a directory path, a missing blob and a corrupt blob are
+all clean errors with exit 1 (Node ddb crashes on a missing path,
+and starts multiple paths' pipes concurrently so their output
+order is not guaranteed). For a corrupt blob the bytes have
+already streamed past when the hash check fails, so the exit
+code is the signal not to trust them.
 
 Restore puts back each file's recorded mode and mtime (atime is set
 to now), as Node ddb's chstat does, and directory mode and mtime
@@ -229,7 +290,7 @@ python3 tests-cross/run_cross_tests.py --blood ./ddb --node "node /path/to/ddb/d
   `Stat` does not expose them. Node ddb's parser accepts this.
 - Ownership is not restored (uid/gid are not recorded, above).
 - Symlinks and special files are skipped (counted), as in Node ddb.
-- No `list`/`clean`/`rm`/`cat` (phase 5), no server/auth/remote
+- No `clean`/`rm` yet (phase 5 destructive half), no server/auth/remote
   (phase 6), no hash-v3/v4 (never).
 - `current` is a copy of the newest index, not a hard link.
 - Sizes are written in full; Node ddb's `size|0` truncates above 2 GiB in the
@@ -304,14 +365,27 @@ recorded; see Known gaps).
 Cross-suite after the change: 45 passed, 4 expected failures (known
 Node ddb divergences, now including directory mtimes), 0 failed.
 
-### Phase 5 — `list` / `cat` / verify-all, then `clean` / `rm`
+### Phase 5 — `list` / `cat` / verify-all (read-only done 2026-12-29), then `clean` / `rm`
 
-Read-only commands first: list sets and instances, `cat` a file out of a
-backup, and `verify` covering every set when `--set-name` is omitted.
-Then the only destructive operations in the tool: `clean` (prune blobs
-no index references) and `rm` (remove entries from an index, then prune
+The read-only half is in: `list` sets/instances/files, `cat` exact
+paths out of a backup, and `verify` covering the whole store
+(fsck) with no flags, one set with `--set-name`, and every set's
+matching instance with `--when` alone — that last row ruled on
+2026-12-29, superseding Node ddb's silently ignoring `--when`
+without a set name. Known divergences from Node ddb here, all
+asserted in the cross-suite: `--when`-alone verify and list cover
+every set (Node fscks / stops after the first set), cat streams
+paths in argument order and errors cleanly on a missing path
+(Node races the pipes and crashes), fsck and verify exit 1 on
+damage (Node exits 0), and a damaged blob is not also counted
+missing. Cross-suite after the change: 52 passed, 7 expected
+failures (known Node ddb divergences), 0 failed.
+
+Still to come, as a separate decision: the only destructive
+operations in the tool, `clean` (prune blobs no index references)
+and `rm` (remove entries from an index, then prune
 newly-unreferenced blobs). Both dry-run by default, and only once
-verify-all is solid enough to trust the reference scan they depend on.
+the fsck reference scan they depend on has mileage.
 
 ### Phase 6 — server / remote
 
@@ -331,7 +405,8 @@ field (kept only for backward compatibility, always `0`).
 
 - `main.blood` — CLI parsing and dispatch
 - `backup.blood` — tree walk, index writing
-- `restore.blood` — restore and verify
+- `restore.blood` — restore
+- `inspect.blood` — list, cat, verify and whole-store fsck
 - `store.blood` — hash-v5 blob paths, config, streaming hash/gzip blob IO
 - `index.blood` — V2 index entry format/parse
 - `filter.blood` — include/exclude glob rules

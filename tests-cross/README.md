@@ -40,7 +40,10 @@ vs `**/name` any depth), verbose `a+`/`a=`/`u+`/`--` indicators, incremental reu
 `--check-hash` (`--`/`c=`/`u=`/`u+`), restore mode/mtime (files and
 directories), restore skip-unchanged/heal-changed, restore
 `--force` over the source (and refusal without it), restore
-filtering, modified/added/removed between backups, multiple sets and
+filtering, list sets/instances/files, list and verify `--when`
+current across sets, cat (exact, binary, multiple paths, missing
+path), whole-store fsck (orphaned/missing/damaged),
+modified/added/removed between backups, multiple sets and
 `--when` instances, corrupt blob detection, missing blob detection,
 rerun self-heals missing and truncated blobs, kill-mid-backup then
 rerun, hand-restore a blob with gzip, index human-readability.
@@ -77,6 +80,14 @@ match Node and the former XFAIL removed.
 - **Node verify exit code:** verify prints `ERROR ...` / Damaged /
   Missing counts but exits 0. The suite treats the report as
   detection; Blood exits 1.
+- **Node, `--when` without `--set-name`:** verify silently ignores
+  `--when` and fscks the whole store; list stops after the first
+  set with a matching instance. Blood covers every set's matching
+  instance for both, and errors when none match.
+- **Node, cat multiple paths:** every file's pipe starts
+  concurrently, so output order is not guaranteed. Blood streams
+  in argument order, and errors cleanly on a path not in the
+  index where Node crashes.
 
 ## First run findings (2026-12-27, Muse's VM)
 

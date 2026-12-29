@@ -3,6 +3,20 @@ namespace ddb_blood
 pub struct Index {
     pub source_root: str
     pub entries: Vec<Entry>
+    // From the V2 STATUS line; .None for a running index or one
+    // whose stats do not parse. List falls back to counting the
+    // entries themselves rather than failing.
+    pub stats: Option<IndexStats>
+}
+
+// The parts of the index stats JSON that list prints. The JSON also
+// carries skipped/folders/backedUp; decoding into this struct
+// ignores fields it does not name.
+@derive(std.Json, Copy)
+pub struct IndexStats {
+    pub files: u64
+    pub bytes: u64
+    pub took: u64
 }
 
 // Header lines (V2 ...) are skipped and the SOURCE root is kept for
@@ -13,8 +27,16 @@ pub fn read_index(destination: str, set_name: str, when: str) -> Index needs { s
     let index_text = std.sys.Fs.read_text(index_path(destination, set_name, when))?
     let source_root = ""
     let entries: Vec<Entry> = []
+    let stats: Option<IndexStats> = .None
     for line in index_text.lines() {
-        if line.is_empty() || line.starts_with("V2 ") {
+        if line.is_empty() {
+            continue
+        }
+        if line.starts_with("V2 STATUS OK ") {
+            stats = parse_index_stats(line[13..line.len()])
+            continue
+        }
+        if line.starts_with("V2 ") {
             continue
         }
         if line.starts_with("SOURCE ") {
@@ -27,7 +49,12 @@ pub fn read_index(destination: str, set_name: str, when: str) -> Index needs { s
         }
         entries.push(entry)
     }
-    Index { source_root: source_root, entries: entries }
+    Index { source_root: source_root, entries: entries, stats: stats }
+}
+
+pub fn parse_index_stats(stats_json: str) -> Option<IndexStats> {
+    let decoded: Option<IndexStats> = try std.json.decode<IndexStats>(stats_json)
+    decoded
 }
 
 pub fn parent_path(path: str) -> str {
@@ -158,7 +185,9 @@ priv fn target_state_for_read_error(move error: std.sys.IoError) -> TargetFileSt
 }
 
 pub fn restore(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    if !is_safe_instance_name(options.set_name) || !is_safe_instance_name(options.when) {
+    let set_name = set_name_or_default(options)
+    let when = when_or_current(options)
+    if !is_safe_instance_name(set_name) || !is_safe_instance_name(when) {
         std.sys.Stdio.eprintln("error: unsafe set name or instance stamp")
         return 2
     }
@@ -167,7 +196,11 @@ pub fn restore(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sy
         std.sys.Stdio.eprintln("error: cowardly refusing to restore backup over source, use either --output or --force")
         return 1
     }
-    let index = read_index(options.destination, options.set_name, options.when)?
+    if !std.sys.Fs.exists(index_path(options.destination, set_name, when))? {
+        std.sys.Stdio.eprintln("error: no backup instance $set_name.$when in ${options.destination}")
+        return 1
+    }
+    let index = read_index(options.destination, set_name, when)?
     let .Some(output_root) = restore_output_root(options.output_dir, index.source_root, options.force) else {
         std.sys.Stdio.eprintln("error: missing root (corrupt instance?) use --output to override")
         return 1
@@ -241,45 +274,6 @@ pub fn restore(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sy
     }
     std.sys.Stdio.write_out("$summary.\n")?
     if corrupt_count > 0 {
-        return 1
-    }
-    0
-}
-
-pub fn verify(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    if !is_safe_instance_name(options.set_name) || !is_safe_instance_name(options.when) {
-        std.sys.Stdio.eprintln("error: unsafe set name or instance stamp")
-        return 2
-    }
-    let .Some(store) = require_store(options.destination, false)? else { return 1 }
-    let index = read_index(options.destination, options.set_name, options.when)?
-    if options.verbose {
-        std.sys.Stdio.write_out("SOURCE ${index.source_root}\n")?
-    }
-    let ok_count: u64 = 0
-    let bad_count: u64 = 0
-    for entry in index.entries {
-        if entry.kind != "F" {
-            continue
-        }
-        let checked_blob = inflate_blob(store, entry.hash, entry.size, .None, "")?
-        if checked_blob is .Good {
-            if options.verbose {
-                std.sys.Stdio.write_out("OK ${entry.hash} ${entry.variant} ${entry.size} ${entry.path}\n")?
-            }
-            ok_count += 1
-            continue
-        }
-        if checked_blob is .Missing {
-            std.sys.Stdio.eprintln("MISSING ${entry.hash} ${entry.variant} ${entry.size} ${entry.path}")
-            bad_count += 1
-            continue
-        }
-        std.sys.Stdio.eprintln("CORRUPT ${entry.hash} ${entry.variant} ${entry.size} ${entry.path}")
-        bad_count += 1
-    }
-    std.sys.Stdio.write_out("Verified $ok_count files, $bad_count bad.\n")?
-    if bad_count > 0 {
         return 1
     }
     0

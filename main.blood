@@ -6,6 +6,8 @@ ddb (Blood rewrite, local hash-v5 only)
   ddb backup  DEST --source SRC [--set-name NAME] [--exclude PATTERN] [--include PATTERN]... [--deep-scan] [--check-hash] [--verbose] [--terse]
   ddb restore DEST [--output DIR] [--force] [--set-name NAME] [--when current|STAMP] [--exclude PATTERN] [--include PATTERN]... [--verbose]
   ddb verify  DEST [--set-name NAME] [--when current|STAMP] [--verbose]
+  ddb list    DEST [--set-name NAME] [--when current|STAMP] [--exclude PATTERN] [--include PATTERN]...
+  ddb cat     DEST [--set-name NAME] [--when current|STAMP] PATH...
 """
 }
 
@@ -14,8 +16,16 @@ pub struct Options {
     pub source_dir: str
     pub destination: str
     pub output_dir: str
-    pub set_name: str
-    pub when: str
+    // .None means the flag was not given at all, which is not the
+    // same as giving the default value: bare `verify DEST` fscks
+    // the whole store, `verify DEST --set-name default` checks one
+    // set, and `verify DEST --when current` checks every set's
+    // current instance. Commands that need a concrete set/instance
+    // (backup, restore, cat) fill the defaults in themselves.
+    pub set_name: Option<str>
+    pub when: Option<str>
+    // File paths to print, for cat.
+    pub paths: Vec<str>
     pub filter_rules: Vec<FilterRule>
     pub deep_scan: bool
     pub verbose: bool
@@ -34,8 +44,9 @@ pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
         source_dir: "",
         destination: "",
         output_dir: "",
-        set_name: "default",
-        when: "current",
+        set_name: .None,
+        when: .None,
+        paths: [],
         filter_rules: [],
         deep_scan: false,
         verbose: false,
@@ -85,8 +96,8 @@ pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
                 "--dest" => options.destination = flag_value.clone(),
                 "--to" => options.destination = flag_value.clone(),
                 "--output" => options.output_dir = flag_value.clone(),
-                "--set-name" => options.set_name = flag_value.clone(),
-                "--when" => options.when = flag_value.clone(),
+                "--set-name" => options.set_name = .Some(flag_value.clone()),
+                "--when" => options.when = .Some(flag_value.clone()),
                 "--exclude" => options.filter_rules.push(exclude_rule(flag_value)),
                 "--include" => options.filter_rules.push(include_rule(flag_value)),
                 _ => return .None,
@@ -109,9 +120,31 @@ pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
             argument_index += 1
             continue
         }
+        if options.command == "cat" {
+            options.paths.push(argument.clone())
+            argument_index += 1
+            continue
+        }
         return .None
     }
     .Some(options)
+}
+
+// The set a command acts on when --set-name was not given, for the
+// commands where omitting it means the default set (backup, restore,
+// cat). Verify and list treat omission differently; see Options.
+pub fn set_name_or_default(options: Options) -> str {
+    if options.set_name is .Some(set_name) {
+        return set_name.clone()
+    }
+    "default"
+}
+
+pub fn when_or_current(options: Options) -> str {
+    if options.when is .Some(when) {
+        return when.clone()
+    }
+    "current"
 }
 
 pub fn run(arguments: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
@@ -124,7 +157,7 @@ pub fn run(arguments: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys
             std.sys.Stdio.eprintln("error: backup needs DEST --source SRC")
             return 2
         }
-        return backup(options.source_dir, options.destination, options.set_name, move options.filter_rules, BackupFlags {
+        return backup(options.source_dir, options.destination, set_name_or_default(options), move options.filter_rules, BackupFlags {
             deep_scan: options.deep_scan,
             verbose: options.verbose,
             terse: options.terse,
@@ -145,6 +178,20 @@ pub fn run(arguments: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys
         }
         return verify(options)?
     }
+    if options.command == "list" {
+        if options.destination.is_empty() {
+            std.sys.Stdio.eprintln("error: list needs DEST")
+            return 2
+        }
+        return list_backups(options)?
+    }
+    if options.command == "cat" {
+        if options.destination.is_empty() || options.paths.is_empty() {
+            std.sys.Stdio.eprintln("error: cat needs DEST PATH...")
+            return 2
+        }
+        return cat_files(options)?
+    }
     std.sys.Stdio.eprintln(usage())
     2
 }
@@ -161,8 +208,10 @@ test "parse args" {
     assert options.source_dir == "/src"
     assert options.destination == "/dest"
     assert options.output_dir == ""
-    assert options.set_name == "default"
-    assert options.when == "current"
+    assert options.set_name.is_none()
+    assert options.when.is_none()
+    assert set_name_or_default(options) == "default"
+    assert when_or_current(options) == "current"
     assert options.filter_rules.len() == 2
     assert !options.filter_rules[0].include
     assert options.filter_rules[0].pattern == "*.log"
@@ -192,4 +241,24 @@ test "parse args positional and aliases" {
     let .Some(legacy) = parse_args(["backup", "--from", "/src", "--dest", "/dest"]) else { assert false }
     assert legacy.source_dir == "/src"
     assert legacy.destination == "/dest"
+}
+
+test "parse args set-name and when presence" {
+    // Absent and present-with-the-default-value must stay distinct:
+    // verify and list give them different meanings.
+    let .Some(bare) = parse_args(["verify", "/dest"]) else { assert false }
+    assert bare.set_name.is_none()
+    assert bare.when.is_none()
+    let .Some(named) = parse_args(["verify", "/dest", "--set-name", "default"]) else { assert false }
+    assert named.set_name is .Some("default")
+    assert named.when.is_none()
+    let .Some(when_only) = parse_args(["verify", "/dest", "--when", "current"]) else { assert false }
+    assert when_only.set_name.is_none()
+    assert when_only.when is .Some("current")
+    let .Some(cat) = parse_args(["cat", "/dest", "--set-name", "alpha", "a.txt", "sub/b.txt"]) else { assert false }
+    assert cat.destination == "/dest"
+    assert cat.paths.len() == 2
+    assert cat.paths[0] == "a.txt"
+    assert cat.paths[1] == "sub/b.txt"
+    assert parse_args(["list", "/dest", "extra"]).is_none()
 }

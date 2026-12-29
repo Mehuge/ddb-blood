@@ -1,0 +1,640 @@
+namespace ddb_blood
+
+// Read-only inspection commands: list, cat, and verify (including
+// whole-store fsck). Nothing here writes to the store.
+
+// One backup instance index file, backups/<set_name>.<when>, where
+// when is "current", "running", or a timestamp stamp.
+pub struct InstanceRef {
+    pub set_name: str
+    pub when: str
+}
+
+// Split an index file name at its last dot, as Node's path.extname
+// does, so set names may themselves contain dots. Files that are
+// not instance indexes (anything whose suffix is not current,
+// running, or a stamp) return .None and are ignored.
+pub fn parse_index_file_name(file_name: str) -> Option<InstanceRef> {
+    let last_dot: u64 = 0
+    let found_dot = false
+    for character_index in 0..file_name.len() {
+        if file_name[character_index..character_index + 1] == "." {
+            last_dot = character_index
+            found_dot = true
+        }
+    }
+    if !found_dot || last_dot == 0 {
+        return .None
+    }
+    let set_name = file_name[0..last_dot].clone()
+    let when = file_name[last_dot + 1..file_name.len()].clone()
+    if when != "current" && when != "running" && !is_instance_stamp(when) {
+        return .None
+    }
+    .Some(InstanceRef { set_name: set_name, when: when })
+}
+
+// Every instance index in the store, sorted by set then instance,
+// so output order does not depend on directory listing order.
+pub fn list_instances(destination: str) -> Vec<InstanceRef> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let instances: Vec<InstanceRef> = []
+    for backup_file in std.sys.Fs.list("$destination/backups")? {
+        if backup_file.kind != .File {
+            continue
+        }
+        if backup_file.name.starts_with(".") {
+            continue
+        }
+        let .Some(instance) = parse_index_file_name(backup_file.name) else { continue }
+        instances.push(instance)
+    }
+    instances.sort_by { left, right =>
+        if left.set_name != right.set_name {
+            std.text.cmp(left.set_name, right.set_name)
+        } else {
+            std.text.cmp(left.when, right.when)
+        }
+    }
+    instances
+}
+
+// The instances a --set-name / --when pair selects, for list and
+// for verify with --when alone. An absent flag matches everything
+// on that axis.
+pub fn matching_instances(instances: Vec<InstanceRef>, set_name: Option<str>, when: Option<str>) -> Vec<InstanceRef> {
+    let matching: Vec<InstanceRef> = []
+    for instance in instances {
+        if set_name is .Some(wanted_set) && instance.set_name != wanted_set {
+            continue
+        }
+        if when is .Some(wanted_when) && instance.when != wanted_when {
+            continue
+        }
+        matching.push(InstanceRef { set_name: instance.set_name.clone(), when: instance.when.clone() })
+    }
+    matching
+}
+
+priv fn options_have_safe_names(options: Options) -> bool {
+    if options.set_name is .Some(set_name) && !is_safe_instance_name(set_name) {
+        return false
+    }
+    if options.when is .Some(when) && !is_safe_instance_name(when) {
+        return false
+    }
+    true
+}
+
+// ---------------------------------------------------------------- list
+
+// Node's list summary size: mebibytes truncated to two decimals,
+// printed the way JavaScript prints the resulting number (1.5, not
+// 1.50; 1, not 1.00).
+pub fn megabytes_text(bytes: u64) -> str {
+    let hundredths = bytes * 100 / 1048576
+    let whole = hundredths / 100
+    let fraction = hundredths % 100
+    if fraction == 0 {
+        return "$whole"
+    }
+    if fraction % 10 == 0 {
+        return "${whole}.${fraction / 10}"
+    }
+    if fraction < 10 {
+        return "${whole}.0$fraction"
+    }
+    "${whole}.$fraction"
+}
+
+// Node's list summary duration: took milliseconds as seconds,
+// printed the way JavaScript prints took/1000.
+pub fn seconds_text(milliseconds: u64) -> str {
+    let whole = milliseconds / 1000
+    let fraction = milliseconds % 1000
+    if fraction == 0 {
+        return "$whole"
+    }
+    let padded_fraction = "$fraction"
+    while padded_fraction.len() < 3 {
+        padded_fraction = "0$padded_fraction"
+    }
+    while padded_fraction.ends_with("0") {
+        padded_fraction = padded_fraction[0..padded_fraction.len() - 1].clone()
+    }
+    "${whole}.$padded_fraction"
+}
+
+pub fn pad_left(text: str, width: u64) -> str {
+    let padded = text.clone()
+    while padded.len() < width {
+        padded = " $padded"
+    }
+    padded
+}
+
+// One file line of list --when, in Node's format:
+//   <mtime> <uid>:<gid> <mode> <size, width 10> <path>
+// Owners Blood did not record print as "-", as Node prints missing
+// uid/gid.
+pub fn list_file_line(entry: Entry) -> str {
+    let uid = entry.uid.clone()
+    if uid.is_empty() {
+        uid = "-"
+    }
+    let gid = entry.gid.clone()
+    if gid.is_empty() {
+        gid = "-"
+    }
+    "${entry.mtime} $uid:$gid ${entry.mode} ${pad_left("${entry.size}", 10)} ${entry.path}"
+}
+
+pub fn list_backups(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if !options_have_safe_names(options) {
+        std.sys.Stdio.eprintln("error: unsafe set name or instance stamp")
+        return 2
+    }
+    let .Some(store) = require_store(options.destination, false)? else { return 1 }
+    let instances = list_instances(store.destination)?
+    if options.when.is_some() {
+        return list_instance_files(options, instances)?
+    }
+    list_instance_summaries(options, instances)?
+}
+
+// list with --when: the files of every matching instance. With no
+// --set-name that is every set having that instance (Node stops
+// after the first set; matching verify's --when-alone rule is the
+// consistent reading, and the difference is documented).
+priv fn list_instance_files(options: Options, instances: Vec<InstanceRef>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let matching = matching_instances(instances, options.set_name, options.when)
+    if matching.is_empty() {
+        std.sys.Stdio.eprintln("error: no backup instance matches in ${options.destination}")
+        return 1
+    }
+    let show_set_headers = options.set_name.is_none()
+    for instance in matching {
+        if show_set_headers {
+            std.sys.Stdio.write_out("Backup Set: ${instance.set_name}\n")?
+        }
+        let index = read_index(options.destination, instance.set_name, instance.when)?
+        for entry in index.entries {
+            if entry.kind != "F" {
+                continue
+            }
+            if path_is_ignored(entry.path, false, options.filter_rules) {
+                continue
+            }
+            std.sys.Stdio.write_out("${list_file_line(entry)}\n")?
+        }
+    }
+    0
+}
+
+// list with no --when: one summary line per timestamped instance,
+// grouped under a Backup Set header when listing every set, in
+// Node's format. current/running are not instances to summarise.
+priv fn list_instance_summaries(options: Options, instances: Vec<InstanceRef>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if options.set_name is .Some(wanted_set) {
+        let set_exists = matching_instances(instances, options.set_name, .None).len() > 0
+        if !set_exists {
+            std.sys.Stdio.eprintln("error: no backup set $wanted_set in ${options.destination}")
+            return 1
+        }
+    }
+    let show_set_headers = options.set_name.is_none()
+    let current_set_header = ""
+    for instance in instances {
+        if !is_instance_stamp(instance.when) {
+            continue
+        }
+        if options.set_name is .Some(wanted_set) && instance.set_name != wanted_set {
+            continue
+        }
+        if show_set_headers && instance.set_name != current_set_header {
+            std.sys.Stdio.write_out("Backup Set: ${instance.set_name}\n")?
+            current_set_header = instance.set_name.clone()
+        }
+        let index = read_index(options.destination, instance.set_name, instance.when)?
+        let (file_count, byte_count, took_ms) = index_summary_counts(index)
+        std.sys.Stdio.write_out("${instance_stamp_to_iso(instance.when)} $file_count files ${megabytes_text(byte_count)} MB took ${seconds_text(took_ms)} seconds\n")?
+    }
+    0
+}
+
+// File count, byte count and duration for a list summary line:
+// from the index stats when present, counted from the entries when
+// not (a running or hand-written index), with duration 0 then.
+pub fn index_summary_counts(index: Index) -> (u64, u64, u64) {
+    if index.stats is .Some(stats) {
+        return (stats.files, stats.bytes, stats.took)
+    }
+    let file_count: u64 = 0
+    let byte_count: u64 = 0
+    for entry in index.entries {
+        if entry.kind == "F" {
+            file_count += 1
+            byte_count += entry.size
+        }
+    }
+    (file_count, byte_count, 0)
+}
+
+// ----------------------------------------------------------------- cat
+
+// Print exact paths from one instance to stdout, in argument
+// order, binary-safe and hash-checked while streaming. Node
+// crashes on a path that is not in the index (find returns
+// undefined, then .type throws); here that is a clean error and
+// exit 1, as is a directory path, a missing blob, and a corrupt
+// blob (whose bytes have already streamed past by the time the
+// hash check fails, so the exit code is the signal not to trust
+// them). Paths are exact index paths; no pattern matching, no
+// leading ./ stripping. --set-name/--when default to
+// default/current, as restore does (Node cat with no set name
+// looks for a set literally named undefined).
+pub fn cat_files(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if !options_have_safe_names(options) {
+        std.sys.Stdio.eprintln("error: unsafe set name or instance stamp")
+        return 2
+    }
+    let set_name = set_name_or_default(options)
+    let when = when_or_current(options)
+    let .Some(store) = require_store(options.destination, false)? else { return 1 }
+    if !std.sys.Fs.exists(index_path(options.destination, set_name, when))? {
+        std.sys.Stdio.eprintln("error: no backup instance $set_name.$when in ${options.destination}")
+        return 1
+    }
+    let index = read_index(options.destination, set_name, when)?
+    for path in options.paths {
+        let entry = find_entry(index, path)
+        if entry is .None {
+            std.sys.Stdio.eprintln("error: $path is not in backup $set_name.$when")
+            return 1
+        }
+        let .Some(found_entry) = entry else { return 1 }
+        if found_entry.kind != "F" {
+            std.sys.Stdio.eprintln("error: $path is not a file in backup $set_name.$when")
+            return 1
+        }
+        let outcome = inflate_blob_to_stdout(store, found_entry.hash, found_entry.size)?
+        if outcome is .Missing {
+            std.sys.Stdio.eprintln("MISSING ${found_entry.hash} ${found_entry.variant} ${found_entry.size} ${found_entry.path}")
+            return 1
+        }
+        if outcome is .Corrupt {
+            std.sys.Stdio.eprintln("CORRUPT ${found_entry.hash} ${found_entry.variant} ${found_entry.size} ${found_entry.path}")
+            return 1
+        }
+    }
+    0
+}
+
+pub fn find_entry(index: Index, path: str) -> Option<Entry> {
+    for entry in index.entries {
+        if entry.path == path {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
+// -------------------------------------------------------------- verify
+
+// What a verify invocation checks, from which flags were given:
+//   neither flag        whole-store fsck
+//   --set-name only     that set's current instance
+//   both                that set at that instance
+//   --when only         every set's instance at that when
+// Node branches on setname alone and silently ignores --when
+// without it; the --when-alone row is the deliberate difference.
+pub enum VerifyScope {
+    WholeStore,
+    Instances(Vec<InstanceRef>),
+    NoMatch,
+}
+
+pub fn verify_scope(set_name: Option<str>, when: Option<str>, instances: Vec<InstanceRef>) -> VerifyScope {
+    if set_name.is_none() && when.is_none() {
+        return .WholeStore
+    }
+    if set_name is .Some(wanted_set) {
+        let wanted_when = "current"
+        if when is .Some(given_when) {
+            wanted_when = given_when.clone()
+        }
+        return .Instances([InstanceRef { set_name: wanted_set.clone(), when: wanted_when }])
+    }
+    let matching = matching_instances(instances, .None, when)
+    if matching.is_empty() {
+        return .NoMatch
+    }
+    .Instances(matching)
+}
+
+pub fn verify(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if !options_have_safe_names(options) {
+        std.sys.Stdio.eprintln("error: unsafe set name or instance stamp")
+        return 2
+    }
+    let .Some(store) = require_store(options.destination, false)? else { return 1 }
+    let instances = list_instances(store.destination)?
+    match verify_scope(options.set_name, options.when, instances) {
+        .WholeStore => fsck_store(store, options.verbose)?,
+        .NoMatch => {
+            std.sys.Stdio.eprintln("error: no backup instance matches in ${options.destination}")
+            1
+        },
+        .Instances(selected) => verify_instances(store, selected, options.verbose)?,
+    }
+}
+
+priv fn verify_instances(store: Store, selected: Vec<InstanceRef>, verbose: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let any_bad = false
+    for instance in selected {
+        if selected.len() > 1 {
+            std.sys.Stdio.write_out("Backup Set: ${instance.set_name} (${instance.when})\n")?
+        }
+        if !std.sys.Fs.exists(index_path(store.destination, instance.set_name, instance.when))? {
+            std.sys.Stdio.eprintln("error: no backup instance ${instance.set_name}.${instance.when} in ${store.destination}")
+            any_bad = true
+            continue
+        }
+        let bad_count = verify_instance(store, instance, verbose)?
+        if bad_count > 0 {
+            any_bad = true
+        }
+    }
+    if any_bad {
+        return 1
+    }
+    0
+}
+
+// Check every file entry of one instance against its blob, in the
+// output shape verify has always had: verbose SOURCE/OK lines on
+// stdout, MISSING/CORRUPT on stderr, one summary line. Returns how
+// many files were bad.
+priv fn verify_instance(store: Store, instance: InstanceRef, verbose: bool) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let index = read_index(store.destination, instance.set_name, instance.when)?
+    if verbose {
+        std.sys.Stdio.write_out("SOURCE ${index.source_root}\n")?
+    }
+    let ok_count: u64 = 0
+    let bad_count: u64 = 0
+    for entry in index.entries {
+        if entry.kind != "F" {
+            continue
+        }
+        let checked_blob = inflate_blob(store, entry.hash, entry.size, .None, "")?
+        if checked_blob is .Good {
+            if verbose {
+                std.sys.Stdio.write_out("OK ${entry.hash} ${entry.variant} ${entry.size} ${entry.path}\n")?
+            }
+            ok_count += 1
+            continue
+        }
+        if checked_blob is .Missing {
+            std.sys.Stdio.eprintln("MISSING ${entry.hash} ${entry.variant} ${entry.size} ${entry.path}")
+            bad_count += 1
+            continue
+        }
+        std.sys.Stdio.eprintln("CORRUPT ${entry.hash} ${entry.variant} ${entry.size} ${entry.path}")
+        bad_count += 1
+    }
+    std.sys.Stdio.write_out("Verified $ok_count files, $bad_count bad.\n")?
+    bad_count
+}
+
+// --------------------------------------------------------------- fsck
+
+// A blob some index references, by its Node fsck key
+// "<hash>.<variant>.<size>".
+pub struct ReferencedBlob {
+    pub hash: str
+    pub size: u64
+}
+
+// A file found under files.db, by the same key when its path is a
+// well-formed blob path, or by its relative path when not (a
+// leftover temp file, say), which is then simply orphaned.
+pub struct ScannedBlob {
+    pub key: str
+    pub hash: str
+    pub size: u64
+    pub well_formed: bool
+}
+
+pub fn blob_key(hash: str, variant: u64, size: u64) -> str {
+    "$hash.$variant.$size"
+}
+
+// Whole-store check, Node's fsck: every blob referenced by a
+// timestamped index is inflated and hash-checked once, blobs no
+// index references are ORPHANED (reported, not inflated, and not
+// by themselves a failure — pruning them is clean's job), and
+// referenced blobs that are absent or corrupt are MISSING/DAMAGED
+// and exit 1 (Node reports the same totals but exits 0). current
+// indexes are ignored as links to the newest instance; a running
+// index refuses the fsck, as Node does, rather than racing a
+// backup in progress.
+pub fn fsck_store(store: Store, verbose: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let instances = list_instances(store.destination)?
+    let referenced: Map<str, ReferencedBlob> = Map.new()
+    let referenced_keys: Vec<str> = []
+    for instance in instances {
+        if instance.when == "running" {
+            std.sys.Stdio.eprintln("error: a backup is running (${instance.set_name}.running exists); not fscking a store mid-backup")
+            return 1
+        }
+        if !is_instance_stamp(instance.when) {
+            continue
+        }
+        let index = read_index(store.destination, instance.set_name, instance.when)?
+        for entry in index.entries {
+            if entry.kind != "F" {
+                continue
+            }
+            let key = blob_key(entry.hash, entry.variant, entry.size)
+            if referenced.lookup(key).is_none() {
+                referenced.insert(key.clone(), ReferencedBlob { hash: entry.hash.clone(), size: entry.size })
+                referenced_keys.push(key)
+            }
+        }
+    }
+    let scanned: Vec<ScannedBlob> = []
+    scan_blob_files("${store.destination}/files.db", "", mut scanned)?
+    let verified_count: u64 = 0
+    let orphaned_count: u64 = 0
+    let damaged_count: u64 = 0
+    let seen_keys: Map<str, bool> = Map.new()
+    for blob in scanned {
+        if !blob.well_formed || referenced.lookup(blob.key).is_none() {
+            std.sys.Stdio.write_out("ORPHANED ${blob.key}\n")?
+            orphaned_count += 1
+            continue
+        }
+        seen_keys.insert(blob.key.clone(), true)
+        let outcome = inflate_blob(store, blob.hash, blob.size, .None, "")?
+        if outcome is .Good {
+            if verbose {
+                std.sys.Stdio.write_out("OK ${blob.key}\n")?
+            }
+            verified_count += 1
+            continue
+        }
+        std.sys.Stdio.eprintln("DAMAGED ${blob.key}")
+        damaged_count += 1
+    }
+    let missing_count: u64 = 0
+    for key in referenced_keys {
+        if seen_keys.lookup(key).is_none() {
+            std.sys.Stdio.eprintln("MISSING $key")
+            missing_count += 1
+        }
+    }
+    std.sys.Stdio.write_out("Total ${scanned.len()} Verified $verified_count Orphaned $orphaned_count Damaged $damaged_count Missing $missing_count\n")?
+    if damaged_count > 0 || missing_count > 0 {
+        return 1
+    }
+    0
+}
+
+priv fn scan_blob_files(directory: str, relative_dir: str, mut scanned: Vec<ScannedBlob>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let directory_entries = std.sys.Fs.list(directory)?
+    directory_entries.sort_by { left, right => std.text.cmp(left.name, right.name) }
+    for directory_entry in directory_entries {
+        let relative_path = join_path(relative_dir, directory_entry.name)
+        if directory_entry.kind == .Dir {
+            scan_blob_files(join_path(directory, directory_entry.name), relative_path, mut scanned)?
+            continue
+        }
+        if directory_entry.kind == .File {
+            scanned.push(scanned_blob(relative_path))
+        }
+    }
+}
+
+// A well-formed blob path is aa/bb/<60 hex>.<size>, reassembling
+// the hash from the two directory names and the file name, as
+// Node's keyFromFile does.
+pub fn scanned_blob(relative_path: str) -> ScannedBlob {
+    let components = relative_path.split("/")
+    if components.len() == 3 {
+        let (name, size_text) = split_last_dot(components[2])
+        let hash = "${components[0]}${components[1]}$name"
+        let size = parse_count(size_text)
+        if is_sha256_hex(hash) && size is .Some(parsed_size) {
+            return ScannedBlob {
+                key: blob_key(hash, 0, parsed_size),
+                hash: hash,
+                size: parsed_size,
+                well_formed: true,
+            }
+        }
+    }
+    ScannedBlob { key: relative_path.clone(), hash: "", size: 0, well_formed: false }
+}
+
+pub fn split_last_dot(text: str) -> (str, str) {
+    let last_dot: u64 = 0
+    let found_dot = false
+    for character_index in 0..text.len() {
+        if text[character_index..character_index + 1] == "." {
+            last_dot = character_index
+            found_dot = true
+        }
+    }
+    if !found_dot {
+        return (text.clone(), "")
+    }
+    (text[0..last_dot].clone(), text[last_dot + 1..text.len()].clone())
+}
+
+// --------------------------------------------------------------- tests
+
+test "index file name parsing" {
+    let .Some(plain) = parse_index_file_name("default.current") else { assert false }
+    assert plain.set_name == "default"
+    assert plain.when == "current"
+    let .Some(dotted) = parse_index_file_name("my.set.20261229T120000000Z") else { assert false }
+    assert dotted.set_name == "my.set"
+    assert dotted.when == "20261229T120000000Z"
+    assert parse_index_file_name("README").is_none()
+    assert parse_index_file_name(".DS_Store").is_none()
+    assert parse_index_file_name("default.updated-20261229T120000000Z").is_none()
+    assert parse_index_file_name(".current").is_none()
+}
+
+test "verify scope from flags" {
+    let instances: Vec<InstanceRef> = [
+        InstanceRef { set_name: "alpha", when: "current" },
+        InstanceRef { set_name: "alpha", when: "20261229T120000000Z" },
+        InstanceRef { set_name: "beta", when: "current" },
+    ]
+    assert verify_scope(.None, .None, instances) is .WholeStore
+    let named = verify_scope(.Some("alpha"), .None, instances)
+    if named is .Instances(selected) {
+        assert selected.len() == 1
+        assert selected[0].set_name == "alpha"
+        assert selected[0].when == "current"
+    } else { assert false }
+    let named_at_stamp = verify_scope(.Some("alpha"), .Some("20261229T120000000Z"), instances)
+    if named_at_stamp is .Instances(selected) {
+        assert selected.len() == 1
+        assert selected[0].when == "20261229T120000000Z"
+    } else { assert false }
+    // --when alone: every set's matching instance, not the default set.
+    let when_alone = verify_scope(.None, .Some("current"), instances)
+    if when_alone is .Instances(selected) {
+        assert selected.len() == 2
+        assert selected[0].set_name == "alpha"
+        assert selected[1].set_name == "beta"
+    } else { assert false }
+    assert verify_scope(.None, .Some("20260101T000000000Z"), instances) is .NoMatch
+}
+
+test "list formatting" {
+    assert megabytes_text(0) == "0"
+    assert megabytes_text(1048576) == "1"
+    assert megabytes_text(1572864) == "1.5"
+    assert megabytes_text(1038091) == "0.99"
+    assert megabytes_text(10485) == "0"
+    assert seconds_text(0) == "0"
+    assert seconds_text(123) == "0.123"
+    assert seconds_text(1200) == "1.2"
+    assert seconds_text(2000) == "2"
+    assert pad_left("42", 10) == "        42"
+    assert pad_left("12345678901", 10) == "12345678901"
+    let entry = Entry {
+        kind: "F",
+        mode: "100644",
+        ctime: "2026-12-27T10:00:00.000Z",
+        mtime: "2026-12-27T10:00:00.000Z",
+        size: 5,
+        hash: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        variant: 0,
+        path: "x.txt",
+    }
+    assert list_file_line(entry) == "2026-12-27T10:00:00.000Z -:- 100644          5 x.txt"
+}
+
+test "scanned blob path parsing" {
+    let hash = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899"
+    let blob = scanned_blob("aa/bb/ccddeeff00112233445566778899aabbccddeeff00112233445566778899.42")
+    assert blob.well_formed
+    assert blob.hash == hash
+    assert blob.size == 42
+    assert blob.key == "$hash.0.42"
+    let leftover = scanned_blob("aa/bb/ccddeeff.42.ddb-partial-123")
+    assert !leftover.well_formed
+    assert leftover.key == "aa/bb/ccddeeff.42.ddb-partial-123"
+    assert !scanned_blob("stray.txt").well_formed
+}
+
+test "index stats parsing" {
+    let .Some(stats) = parse_index_stats("{\"skipped\":1,\"folders\":2,\"files\":3,\"bytes\":4096,\"backedUp\":{\"files\":3,\"bytes\":4096},\"took\":250}") else { assert false }
+    assert stats.files == 3
+    assert stats.bytes == 4096
+    assert stats.took == 250
+    assert parse_index_stats("not json").is_none()
+}

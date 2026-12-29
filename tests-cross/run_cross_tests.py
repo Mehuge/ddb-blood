@@ -158,6 +158,13 @@ class Implementation:
             text=True, timeout=timeout)
         return completed
 
+    def run_bytes(self, arguments, timeout=300):
+        """Like run(), but stdout/stderr stay bytes (cat is binary)."""
+        return subprocess.run(
+            self.command + [str(argument) for argument in arguments],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=timeout)
+
     def run_expect_success(self, arguments, what):
         completed = self.run(arguments)
         check(completed.returncode == 0,
@@ -955,6 +962,198 @@ def case_restore_filter(context, impl):
           "expected a.txt only" % (impl.name, sorted(restored_files)))
 
 
+def make_two_set_destination(context, impl, label):
+    """Alpha set with a.txt + sub/b.txt, beta set with c.txt."""
+    case_dir = context.fresh_dir(label + "-" + impl.name)
+    alpha_source = case_dir / "alpha-source"
+    write_file(alpha_source / "a.txt", "alpha a\n")
+    write_file(alpha_source / "sub" / "b.txt", "alpha b\n")
+    beta_source = case_dir / "beta-source"
+    write_file(beta_source / "c.txt", "beta c\n")
+    destination = case_dir / "destination"
+    impl.backup(destination, alpha_source, set_name="alpha")
+    impl.backup(destination, beta_source, set_name="beta")
+    return case_dir, destination
+
+
+def case_list_sets_instances_files(context, impl):
+    case_dir, destination = make_two_set_destination(context, impl, "list")
+
+    # No --when: instance summaries grouped by set.
+    listed = impl.run_expect_success(["list", destination], "list")
+    check("Backup Set: alpha" in listed.stdout
+          and "Backup Set: beta" in listed.stdout,
+          "list (%s) lacks set headers:\n%s" % (impl.name, listed.stdout))
+    check(re.search(r"^\d{4}-\d{2}-\d{2}T.* 2 files .* MB took .* seconds$",
+                    listed.stdout, re.MULTILINE),
+          "list (%s) lacks alpha summary line:\n%s"
+          % (impl.name, listed.stdout))
+    check(re.search(r"^\d{4}-\d{2}-\d{2}T.* 1 files .* MB took .* seconds$",
+                    listed.stdout, re.MULTILINE),
+          "list (%s) lacks beta summary line:\n%s"
+          % (impl.name, listed.stdout))
+
+    # One set, no header, and its instance files with --when.
+    listed_alpha = impl.run_expect_success(
+        ["list", destination, "--set-name", "alpha"], "list alpha")
+    check("Backup Set:" not in listed_alpha.stdout,
+          "list --set-name alpha (%s) should have no header:\n%s"
+          % (impl.name, listed_alpha.stdout))
+    files = impl.run_expect_success(
+        ["list", destination, "--set-name", "alpha", "--when", "current"],
+        "list alpha current")
+    check(any(line.endswith(" a.txt") for line in files.stdout.splitlines())
+          and any(line.endswith("sub/b.txt") or line.endswith("sub\\b.txt")
+                  for line in files.stdout.splitlines()),
+          "list alpha current (%s) lacks file lines:\n%s"
+          % (impl.name, files.stdout))
+    check(re.search(r"^\d{4}-\d{2}-\d{2}T\S+ \S+:\S+ \d+ +\d+ a\.txt$",
+                    files.stdout, re.MULTILINE),
+          "list alpha current (%s) file line shape wrong:\n%s"
+          % (impl.name, files.stdout))
+
+    # Exclude patterns apply to the file listing.
+    filtered = impl.run_expect_success(
+        ["list", destination, "--set-name", "alpha", "--when", "current",
+         "--exclude", "sub/**"], "list alpha filtered")
+    check("a.txt" in filtered.stdout and "b.txt" not in filtered.stdout,
+          "list --exclude sub/** (%s) wrong:\n%s"
+          % (impl.name, filtered.stdout))
+
+
+def case_list_when_current_all_sets(context, impl):
+    # --when alone lists every set's matching instance. Node stops
+    # after the first set (known divergence, XFAIL there).
+    case_dir, destination = make_two_set_destination(
+        context, impl, "list-when")
+    listed = impl.run_expect_success(
+        ["list", destination, "--when", "current"], "list --when current")
+    check("a.txt" in listed.stdout and "c.txt" in listed.stdout,
+          "list --when current (%s) should list both sets:\n%s"
+          % (impl.name, listed.stdout))
+
+
+def case_cat_files(context, impl):
+    case_dir = context.fresh_dir("cat-" + impl.name)
+    source = case_dir / "source"
+    write_file(source / "a.txt", "cat me\n")
+    binary_content = random.Random(20261229).randbytes(100000)
+    write_file(source / "sub" / "rand.bin", binary_content)
+    destination = case_dir / "destination"
+    impl.backup(destination, source, set_name="alpha")
+
+    catted = impl.run_bytes(
+        ["cat", destination, "--set-name", "alpha", "a.txt"])
+    check(catted.returncode == 0 and catted.stdout == b"cat me\n",
+          "cat a.txt (%s) exit %d stdout %r stderr %r"
+          % (impl.name, catted.returncode, catted.stdout, catted.stderr))
+
+    # Binary-safe, and multiple paths concatenate in order.
+    catted_both = impl.run_bytes(
+        ["cat", destination, "--set-name", "alpha",
+         "sub/rand.bin", "a.txt"])
+    check(catted_both.returncode == 0
+          and catted_both.stdout == binary_content + b"cat me\n",
+          "cat rand.bin a.txt (%s) exit %d, %d bytes out, expected %d"
+          % (impl.name, catted_both.returncode, len(catted_both.stdout),
+             len(binary_content) + 7))
+
+    # A path not in the index, and a directory path, both fail.
+    # (Node crashes on the first; Blood errors cleanly. Either way
+    # the exit code must be non-zero.)
+    missing = impl.run_bytes(
+        ["cat", destination, "--set-name", "alpha", "nope.txt"])
+    check(missing.returncode != 0,
+          "cat missing path (%s) exited 0" % impl.name)
+    directory = impl.run_bytes(
+        ["cat", destination, "--set-name", "alpha", "sub"])
+    check(directory.returncode != 0,
+          "cat directory path (%s) exited 0" % impl.name)
+
+
+def case_verify_fsck(context, impl):
+    case_dir, destination = make_two_set_destination(context, impl, "fsck")
+
+    # Bare verify is a whole-store fsck with totals.
+    clean = impl.run(["verify", destination])
+    check(clean.returncode == 0
+          and re.search(r"Total 3 Verified 3 Orphaned 0 Damaged 0 Missing 0",
+                        clean.stdout),
+          "fsck clean (%s) exit %d:\n%s\n%s"
+          % (impl.name, clean.returncode, clean.stdout, clean.stderr))
+
+    # Plant an orphaned blob: reported, but not damage.
+    orphan_dir = destination / "files.db" / "ff" / "ff"
+    orphan_dir.mkdir(parents=True, exist_ok=True)
+    orphan_hash = "f" * 64
+    (orphan_dir / (("f" * 60) + ".4")).write_bytes(gzip.compress(b"junk"))
+    orphaned = impl.run(["verify", destination])
+    check("ORPHANED %s.0.4" % orphan_hash in orphaned.stdout
+          and re.search(r"Orphaned 1 Damaged 0 Missing 0", orphaned.stdout),
+          "fsck orphan (%s):\n%s\n%s"
+          % (impl.name, orphaned.stdout, orphaned.stderr))
+
+    # Delete a referenced blob: Missing is reported.
+    entries = read_index_entries(destination, set_name="alpha")
+    victim = blob_path_for(
+        destination, [e for e in entries if e["path"] == "a.txt"][0])
+    victim.unlink()
+    missing = impl.run(["verify", destination])
+    check(verify_reported_problem(missing)
+          and re.search(r"Missing 1", missing.stdout),
+          "fsck missing (%s) exit %d:\n%s\n%s"
+          % (impl.name, missing.returncode, missing.stdout, missing.stderr))
+
+    # Corrupt another referenced blob: Damaged is reported.
+    entries = [e for e in read_index_entries(destination, set_name="beta")
+               if e["kind"] == "F"]
+    victim = blob_path_for(destination, entries[0])
+    corrupted = bytearray(victim.read_bytes())
+    corrupted[len(corrupted) // 2] ^= 0xFF
+    victim.write_bytes(bytes(corrupted))
+    damaged = impl.run(["verify", destination])
+    # Node also counts the damaged blob as Missing (it only marks
+    # a hash seen when verification succeeds), hence Missing 1 or 2.
+    check(verify_reported_problem(damaged)
+          and re.search(r"Damaged 1 Missing [12]", damaged.stdout),
+          "fsck damaged (%s) exit %d:\n%s\n%s"
+          % (impl.name, damaged.returncode, damaged.stdout, damaged.stderr))
+
+
+def case_verify_when_current_all_sets(context, impl):
+    # --when alone verifies every set's matching instance, and a
+    # stamp no set has is an error, not silent success. Node
+    # silently ignores --when without --set-name and fscks the
+    # whole store instead (known divergence, XFAIL there).
+    case_dir, destination = make_two_set_destination(
+        context, impl, "verify-when")
+
+    verified = impl.run(["verify", destination, "--when", "current"])
+    check(verified.returncode == 0
+          and "alpha" in verified.stdout and "beta" in verified.stdout
+          and verified.stdout.count("Verified") == 2,
+          "verify --when current (%s) exit %d:\n%s\n%s"
+          % (impl.name, verified.returncode, verified.stdout,
+             verified.stderr))
+
+    # Damage beta only: --when current must catch it via beta, and
+    # --set-name alpha alone must still pass.
+    entries = [e for e in read_index_entries(destination, set_name="beta")
+               if e["kind"] == "F"]
+    blob_path_for(destination, entries[0]).unlink()
+    verified = impl.run(["verify", destination, "--when", "current"])
+    check(verify_reported_problem(verified),
+          "verify --when current (%s) missed beta damage:\n%s\n%s"
+          % (impl.name, verified.stdout, verified.stderr))
+    impl.verify_expect_clean(destination, set_name="alpha")
+
+    no_match = impl.run(
+        ["verify", destination, "--when", "20260101T000000000Z"])
+    check(no_match.returncode != 0,
+          "verify --when <no such stamp> (%s) exited 0:\n%s"
+          % (impl.name, no_match.stdout))
+
+
 # --------------------------------------------------------------------------
 # Case registry and runner
 # --------------------------------------------------------------------------
@@ -982,6 +1181,13 @@ CASES = [
     ("restore --force over source", "single",
      case_restore_force_over_source),
     ("restore filter", "single", case_restore_filter),
+    ("list sets instances files", "single", case_list_sets_instances_files),
+    ("list --when current all sets", "single",
+     case_list_when_current_all_sets),
+    ("cat files", "single", case_cat_files),
+    ("verify fsck whole store", "single", case_verify_fsck),
+    ("verify --when current all sets", "single",
+     case_verify_when_current_all_sets),
     ("modified/added/removed between backups", "single",
      case_modified_and_removed_between_backups),
     ("multiple sets and instances", "single", case_multiple_sets_and_instances),
@@ -1018,6 +1224,21 @@ KNOWN_DIVERGENCES = {
         "hash is in the last backup, so the corrupt-but-present blob "
         "is never rewritten. Blood checks the existing blob under "
         "--check-hash, rewrites it, and heals",
+    ("cat files", "node"):
+        "Node's cat starts every file's pipe concurrently "
+        "(args.forEach without awaiting), so multiple paths come "
+        "out in no guaranteed order, interleaved or swapped. Blood "
+        "streams them in argument order",
+    ("list --when current all sets", "node"):
+        "Node's listWhen returns after the first set with a matching "
+        "instance, so list --when current shows one set only. Blood "
+        "lists every set's matching instance, the same rule verify "
+        "--when alone follows",
+    ("verify --when current all sets", "node"):
+        "Node's verify branches on setname alone and silently "
+        "ignores --when without it, fscking the whole store. Blood "
+        "verifies every set's instance at that when, and errors "
+        "when no set has one",
     ("abort then rerun", "node"):
         "same truncated-blob flaw as above, but timing-dependent: "
         "only when the kill lands mid-blob-write. XPASS means the "
