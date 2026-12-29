@@ -425,6 +425,69 @@ def case_verbose_indicators(context, impl):
           "new file (%s) lacks 'a+ ...new.txt':\n%s" % (impl.name, third.stdout))
 
 
+def case_incremental_reuse_and_check_hash(context, impl):
+    """Second backup reuses unchanged files (--), --check-hash
+    re-hashes them (c=), and a touched or resized file is updated
+    (u). Both implementations speak this indicator language."""
+    case_dir = context.fresh_dir("reuse-" + impl.name)
+    source = case_dir / "source"
+    write_file(source / "a.txt", "alpha\n")
+    write_file(source / "sub" / "b.txt", "beta\n")
+    destination = case_dir / "destination"
+    impl.backup(destination, source)
+
+    time.sleep(0.05)
+    second = impl.backup(destination, source, extra=["--verbose"])
+    second_lines = indicator_lines(second.stdout)
+    check(any(line.startswith("-- ") and line.endswith("a.txt")
+              for line in second_lines),
+          "unchanged second backup (%s) lacks '-- ...a.txt':\n%s"
+          % (impl.name, second.stdout))
+    check(not any(line[0] in "auc" for line in second_lines),
+          "unchanged second backup (%s) re-hashed or stored:\n%s"
+          % (impl.name, second.stdout))
+
+    time.sleep(0.05)
+    checked = impl.backup(destination, source,
+                          extra=["--verbose", "--check-hash"])
+    checked_lines = indicator_lines(checked.stdout)
+    check(any(line.startswith("c= ") and line.endswith("a.txt")
+              for line in checked_lines)
+          and any(line.startswith("c= ") and line.endswith("b.txt")
+                  for line in checked_lines),
+          "--check-hash backup (%s) lacks 'c= ...' lines:\n%s"
+          % (impl.name, checked.stdout))
+    check(not any(line[1:2] == "+" for line in checked_lines),
+          "--check-hash backup (%s) stored something:\n%s"
+          % (impl.name, checked.stdout))
+
+    # Touching (mtime/ctime change, same content) defeats reuse but
+    # the blob is already stored: u=.
+    time.sleep(0.05)
+    os.utime(source / "a.txt")
+    touched = impl.backup(destination, source, extra=["--verbose"])
+    touched_lines = indicator_lines(touched.stdout)
+    check(any(line.startswith("u= ") and line.endswith("a.txt")
+              for line in touched_lines),
+          "touched file (%s) lacks 'u= ...a.txt':\n%s"
+          % (impl.name, touched.stdout))
+    check(any(line.startswith("-- ") and line.endswith("b.txt")
+              for line in touched_lines),
+          "untouched file (%s) should still reuse:\n%s"
+          % (impl.name, touched.stdout))
+
+    # Resizing defeats reuse and stores new content: u+.
+    time.sleep(0.05)
+    write_file(source / "a.txt", "alpha, now longer\n")
+    resized = impl.backup(destination, source, extra=["--verbose"])
+    resized_lines = indicator_lines(resized.stdout)
+    check(any(line.startswith("u+ ") and line.endswith("a.txt")
+              for line in resized_lines),
+          "resized file (%s) lacks 'u+ ...a.txt':\n%s"
+          % (impl.name, resized.stdout))
+    impl.verify_expect_clean(destination)
+
+
 def case_verify_restore_verbose(context, impl):
     case_dir = context.fresh_dir("verify-verbose-" + impl.name)
     source = case_dir / "source"
@@ -597,8 +660,16 @@ def case_rerun_self_heals_truncated_blob(context, impl):
     victim.write_bytes(original_blob[:max(1, len(original_blob) // 3)])
     check(verify_reported_problem(impl.verify(destination)),
           "setup: verify should notice the truncated blob (%s)" % impl.name)
+    # A plain rerun reuses unchanged files without reading their
+    # blobs, so a corrupt-but-present blob survives it in both
+    # implementations; --check-hash is what catches and heals it.
     time.sleep(0.05)
     impl.backup(destination, source)
+    check(verify_reported_problem(impl.verify(destination)),
+          "plain rerun (%s) unexpectedly healed a corrupt-but-present "
+          "blob; reuse should not read it" % impl.name)
+    time.sleep(0.05)
+    impl.backup(destination, source, extra=["--check-hash"])
     impl.verify_expect_clean(destination)
     restored = case_dir / "restored"
     impl.restore(destination, restored)
@@ -731,6 +802,8 @@ CASES = [
     ("exclude bare name root only, **/name any depth", "single",
      case_exclude_bare_name_root_only),
     ("verbose indicators", "single", case_verbose_indicators),
+    ("incremental reuse + check-hash", "single",
+     case_incremental_reuse_and_check_hash),
     ("verify/restore verbose", "single", case_verify_restore_verbose),
     ("modified/added/removed between backups", "single",
      case_modified_and_removed_between_backups),
@@ -756,13 +829,13 @@ KNOWN_DIVERGENCES = {
     ("rerun self-heals missing blob", "node"):
         "Node's unchanged-file shortcut trusts the previous index and "
         "never checks the blob exists, so a deleted blob is not "
-        "rewritten on rerun. Blood rehashes and verifies every blob",
+        "rewritten on rerun. Blood reuses the hash too, but stats "
+        "that the blob exists and rewrites it if missing",
     ("rerun self-heals truncated blob", "node"):
-        "a truncated blob (as left by a killed backup) makes Node fail "
-        "that file (Z_BUF_ERROR) on every rerun instead of rewriting "
-        "the blob, dropping it from the index -- verify then passes "
-        "and restore is silently incomplete. Blood rewrites the "
-        "corrupt blob and heals",
+        "even under --check-hash Node trusts its previous index: the "
+        "hash is in the last backup, so the corrupt-but-present blob "
+        "is never rewritten. Blood checks the existing blob under "
+        "--check-hash, rewrites it, and heals",
     ("abort then rerun", "node"):
         "same truncated-blob flaw as above, but timing-dependent: "
         "only when the kill lands mid-blob-write. XPASS means the "

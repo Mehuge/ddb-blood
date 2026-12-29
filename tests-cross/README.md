@@ -36,7 +36,8 @@ Per implementation: basic backup/verify/restore (empty file/dir,
 nested dirs, spaces and unicode in names), large files (3 MB random +
 ~4 MB compressible), dedup and second-backup-stores-nothing,
 excludes/includes (`**/*.log`, include override, bare name root-only
-vs `**/name` any depth), verbose `a+`/`a=`/`u+`/`--` indicators,
+vs `**/name` any depth), verbose `a+`/`a=`/`u+`/`--` indicators, incremental reuse and
+`--check-hash` (`--`/`c=`/`u=`/`u+`),
 modified/added/removed between backups, multiple sets and
 `--when` instances, corrupt blob detection, missing blob detection,
 rerun self-heals missing and truncated blobs, kill-mid-backup then
@@ -58,14 +59,15 @@ was ruled wrong and `filter.js` right, so Blood was changed to
 match Node and the former XFAIL removed.
 - **Node, self-heal missing blob:** the unchanged-file shortcut
   trusts the previous index and never checks the blob exists, so a
-  deleted blob is not rewritten on rerun. Blood rehashes and
-  verifies every blob.
-- **Node, self-heal truncated blob / abort:** a blob truncated by a
-  killed backup makes Node fail that file (`Z_BUF_ERROR`) on every
-  rerun instead of rewriting it, dropping it from the index; verify
-  then passes and restore is silently incomplete. The kill-based
-  case is timing-dependent (XPASS when the kill lands harmlessly);
-  the truncated-blob case reproduces it deterministically.
+  deleted blob is not rewritten on rerun. Blood reuses the hash
+  too, but stats that the blob exists and rewrites it if missing.
+- **Node, self-heal truncated blob / abort:** a corrupt-but-present
+  blob survives a plain rerun in both implementations (reuse does
+  not read it), and even `--check-hash` does not heal it in Node,
+  which trusts its previous index and never rewrites the blob.
+  Blood checks the existing blob under `--check-hash`, rewrites
+  it, and heals. The kill-based case is timing-dependent (XPASS
+  when the kill lands harmlessly).
 - **Node verify exit code:** verify prints `ERROR ...` / Damaged /
   Missing counts but exits 0. The suite treats the report as
   detection; Blood exits 1.

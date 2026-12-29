@@ -3,7 +3,7 @@ namespace ddb_blood
 pub fn usage() -> str {
     """
 ddb (Blood rewrite, local hash-v5 only)
-  ddb backup  DEST --source SRC [--set-name NAME] [--exclude PATTERN] [--include PATTERN]... [--deep-scan] [--verbose] [--terse]
+  ddb backup  DEST --source SRC [--set-name NAME] [--exclude PATTERN] [--include PATTERN]... [--deep-scan] [--check-hash] [--verbose] [--terse]
   ddb restore DEST --output DIR [--set-name NAME] [--when current|STAMP] [--verbose]
   ddb verify  DEST [--set-name NAME] [--when current|STAMP] [--verbose]
 """
@@ -20,6 +20,7 @@ pub struct Options {
     pub deep_scan: bool
     pub verbose: bool
     pub terse: bool
+    pub check_hash: bool
 }
 
 // .None means the arguments were not understood: an unknown flag, a flag
@@ -38,6 +39,7 @@ pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
         deep_scan: false,
         verbose: false,
         terse: false,
+        check_hash: false,
     }
     let argument_index: u64 = 0
     while argument_index < arguments.len() {
@@ -54,6 +56,11 @@ pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
         }
         if argument == "--terse" {
             options.terse = true
+            argument_index += 1
+            continue
+        }
+        if argument == "--check-hash" {
+            options.check_hash = true
             argument_index += 1
             continue
         }
@@ -114,6 +121,7 @@ pub fn run(arguments: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys
             deep_scan: options.deep_scan,
             verbose: options.verbose,
             terse: options.terse,
+            check_hash: options.check_hash,
         })?
     }
     if options.command == "restore" {
@@ -141,7 +149,7 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
 }
 
 test "parse args" {
-    let .Some(options) = parse_args(["backup", "/dest", "--source", "/src", "--exclude", "*.log", "--include", "keep.log", "--deep-scan", "--verbose", "--terse"]) else { assert false }
+    let .Some(options) = parse_args(["backup", "/dest", "--source", "/src", "--exclude", "*.log", "--include", "keep.log", "--deep-scan", "--verbose", "--terse", "--check-hash"]) else { assert false }
     assert options.command == "backup"
     assert options.source_dir == "/src"
     assert options.destination == "/dest"
@@ -156,6 +164,7 @@ test "parse args" {
     assert options.deep_scan
     assert options.verbose
     assert options.terse
+    assert options.check_hash
 }
 
 test "parse args rejects nonsense" {

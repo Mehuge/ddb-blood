@@ -1,10 +1,11 @@
-# ddb in Blood — phases 1–2
+# ddb in Blood — phases 1–3
 
 A rewrite (not a line-by-line port) of [Mehuge/ddb](https://github.com/mehuge/ddb)
 — the original ddb, written in Node.js ("Node ddb" below) — in the
 [Blood](https://github.com/anomalyco/blood) language, binary compatible
 with the **hash-v5** store format. So far it is the sync local core only:
-`backup`, `restore`, `verify`, all streaming (phase 2). No server, no
+`backup`, `restore`, `verify`, all streaming (phase 2), with
+incremental reuse of unchanged files (phase 3). No server, no
 auth, no remote.
 
 > Blood is early pre-alpha and its crypto/TLS are unaudited. This is a
@@ -28,8 +29,9 @@ blood run -- restore /tmp/ddb-dest --output /tmp/ddb-out
 
 Options: `--set-name NAME` (default `default`), `--when current|STAMP`
 (restore/verify), `--exclude PATTERN` / `--include PATTERN` (repeatable,
-interleaved in argument order), `--deep-scan`, `--verbose` and
-`--terse` (backup only; `--verbose` also works on verify/restore, below).
+interleaved in argument order), `--deep-scan`, `--check-hash`,
+`--verbose` and `--terse` (backup only; `--verbose` also works on
+verify/restore, below).
 
 Include/exclude patterns follow Node ddb's `filter.js`: rules are
 evaluated in order, the last matching rule wins, and anything
@@ -75,20 +77,28 @@ a- /home/user/Documents
 a+ /home/user/Documents/notes.txt
 a= /home/user/Documents/copy-of-notes.txt
 -- /home/user/Documents/unchanged.txt
+c= /home/user/Documents/rehashed.txt
 u+ /home/user/Documents/edited.txt
 ```
 
 First character: `a` added (not in the previous backup of this set),
 `u` updated, `-` unchanged (same size, ctime and mtime as the
-previous index). Second character: `+` blob newly stored, `=` blob
-already in the store, `-` nothing stored (unchanged files, and
-directories always). Excluded and skipped entries are not listed.
-A brand-new directory in a later backup shows `--`, not `a-`; that
-is Node ddb's behaviour, kept as-is. Node ddb's `c` (unchanged file
-re-hashed under `--check-hash`) is not implemented. The indicators
-are reporting only: every file is still hashed and its blob
-verified, so a missing or corrupt blob for an unchanged file is
-rewritten and shows `-+`. `--terse` prints only files whose blob
+previous index, and not modified after that backup), `c` unchanged
+but re-hashed because `--check-hash` was given. Second character:
+`+` blob newly stored, `=` blob already in the store, `-` nothing
+stored (reused files, and directories always). Excluded and skipped
+entries are not listed. A brand-new directory in a later backup
+shows `--`, not `a-`; that is Node ddb's behaviour, kept as-is.
+
+Unchanged files are not read at all: their hash is reused from the
+previous index, as in Node ddb. One deliberate improvement on Node
+ddb, which trusts the index blindly and so never notices a missing
+blob: the blob's existence is still checked with a cheap stat, and
+a missing blob is rewritten on an ordinary rerun, showing `-+`.
+A corrupt-but-present blob is not read on the reuse path, so only
+`--check-hash` (which re-hashes everything and checks each existing
+blob, rewriting any that are corrupt or missing, showing `c+`) or
+`verify` catches that. `--terse` prints only files whose blob
 was newly stored, in the same format, and is overridden by
 `--verbose`. The periodic progress line is suppressed under both,
 since verbose already lists everything and terse means minimal
@@ -185,8 +195,6 @@ python3 tests-cross/run_cross_tests.py --blood ./ddb --node "node /path/to/ddb/d
   `Stat` does not expose them. Node ddb's parser accepts this.
 - Restore does not restore mode/mtime/ownership, and does not skip
   unchanged files. Node ddb does both. Phase 4.
-- No incremental shortcut: every file is hashed every backup (Node ddb reuses
-  the last index when mtime/ctime/size are unchanged). Phase 3.
 - Symlinks and special files are skipped (counted), as in Node ddb.
 - No `list`/`clean`/`rm`/`cat` (phase 5), no server/auth/remote
   (phase 6), no hash-v3/v4 (never).
@@ -224,16 +232,23 @@ of memory. Cross-suite after the change: 35 passed, 2 expected
 failures (known Node ddb divergences), 0 failed, including 3 MiB files
 crossing in both directions.
 
-### Phase 3 — incremental reuse + `--check-hash`
+### Phase 3 — incremental reuse + `--check-hash` (done 2026-12-29)
 
-Stop re-hashing unchanged files: reuse the previous index entry when
-size, mtime and ctime all match, as Node ddb does, with Node ddb's `c` verbose
-indicator and `--check-hash` to force re-hashing. One deliberate
-improvement on Node ddb: it trusts the index blindly, which is why it
-never self-heals a missing blob. Here, reuse the hash but still cheaply
-stat that the blob exists, and rewrite it if it does not — self-healing
-preserved at near-zero cost. A corrupt-but-present blob is still only
-caught by `--check-hash` or `verify`.
+Unchanged files are no longer re-hashed: when size, mtime and ctime
+all match the previous index entry (and the file was not modified
+after that backup), the previous hash is reused without reading the
+file, as Node ddb does, with Node ddb's `-`/`c` verbose indicators
+and `--check-hash` to force re-hashing everything. Reused files
+count in the stats' files/bytes but not in backedUp, as in Node ddb.
+One deliberate improvement on Node ddb: it trusts the index blindly,
+which is why it never self-heals a missing blob. Here the hash is
+reused but the blob's existence is still cheaply stat-checked, and
+a missing blob is rewritten — self-healing preserved at near-zero
+cost. A corrupt-but-present blob is still only caught by
+`--check-hash` or `verify`.
+
+Cross-suite after the change: 36 passed, 3 expected failures (known
+Node ddb divergences), 0 failed.
 
 ### Phase 4 — restore fidelity
 

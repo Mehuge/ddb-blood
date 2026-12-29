@@ -29,10 +29,13 @@ pub struct BackupRun {
     pub deep_scan: bool
     pub verbose: bool
     pub terse: bool
-    // The previous backup of this set, for the a/u/- verbose
-    // indicator. Reporting only: every file is still hashed and its
-    // blob verified, so a corrupt or missing blob self-heals even
-    // when the file itself is unchanged.
+    // Re-hash every file even when it looks unchanged, instead of
+    // reusing the previous index entry (Node's --check-hash).
+    pub check_hash: bool
+    // The previous backup of this set. A file whose size, ctime and
+    // mtime all match its previous entry reuses that entry's hash
+    // without being read, unless check_hash is set; the entries
+    // also drive the a/u/-/c verbose indicator.
     pub has_previous_backup: bool
     pub previous_backup_time: str
     pub previous_entries: Map<str, Entry>
@@ -50,6 +53,7 @@ pub struct BackupFlags {
     pub deep_scan: bool
     pub verbose: bool
     pub terse: bool
+    pub check_hash: bool
 }
 
 pub fn backup(source_dir: str, destination: str, set_name: str, move filter_rules: Vec<FilterRule>, flags: BackupFlags) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
@@ -63,17 +67,9 @@ pub fn backup(source_dir: str, destination: str, set_name: str, move filter_rule
     }
     let .Some(store) = require_store(destination, true)? else { return 1 }
     let started_at = std.sys.Clock.now()
-    // Only verbose/terse need the previous index; a plain backup
-    // does not pay to read and parse it.
-    let has_previous_backup = false
-    let previous_backup_time = ""
-    let previous_entries: Map<str, Entry> = Map.new()
-    if flags.verbose || flags.terse {
-        let (loaded_has_previous, loaded_previous_time, loaded_previous_entries) = load_previous_backup(destination, set_name, source_dir)?
-        has_previous_backup = loaded_has_previous
-        previous_backup_time = loaded_previous_time
-        previous_entries = loaded_previous_entries
-    }
+    // The previous index is always loaded: unchanged files reuse
+    // its hashes instead of being re-read, as in Node.
+    let (has_previous_backup, previous_backup_time, previous_entries) = load_previous_backup(destination, set_name, source_dir)?
     let run = BackupRun {
         source_dir: source_dir.clone(),
         store: store,
@@ -82,6 +78,7 @@ pub fn backup(source_dir: str, destination: str, set_name: str, move filter_rule
         deep_scan: flags.deep_scan,
         verbose: flags.verbose,
         terse: flags.terse,
+        check_hash: flags.check_hash,
         has_previous_backup: has_previous_backup,
         previous_backup_time: previous_backup_time,
         previous_entries: previous_entries,
@@ -196,19 +193,44 @@ pub fn walk(directory: str, relative_path: str, mut run: BackupRun, mut stats: S
 pub fn backup_file(file_path: str, relative_path: str, mut run: BackupRun, mut stats: Stats, mut index_text: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let file_stat = std.sys.Fs.stat(file_path)?
     let file_size = file_stat.len
-    // Hash first, streaming; storing deflates only if the
-    // store does not already have this content, so duplicates and
-    // unchanged files cost a hash and nothing more.
-    let content_hash = hash_file(file_path, file_size, run.store.chunk_size)?
-    let newly_stored = put_blob_file_reporting_newly_stored(run.store, file_path, content_hash, file_size, run.unique_suffix)?
+    let file_ctime = iso_millis(file_stat.changed)
+    let file_mtime = iso_millis(file_stat.modified)
+    let previous_entry = run.previous_entries.lookup("F:$relative_path")
+    let content_hash = ""
+    let newly_stored = false
+    if hash_reused_from_previous_backup(previous_entry, file_size, file_ctime, file_mtime, run.previous_backup_time, run.check_hash) is .Some(reused_hash) {
+        // Reuse the previous hash without reading the file, as Node
+        // does. One improvement on Node, which trusts the index
+        // blindly and so never notices a missing blob: stat that
+        // the blob is still there, and rewrite it if it is not, so
+        // a missing blob self-heals on an ordinary rerun. A
+        // corrupt-but-present blob is not read here; --check-hash
+        // and verify are what catch that.
+        content_hash = reused_hash
+        if !std.sys.Fs.exists(blob_path(run.store.destination, content_hash, file_size))? {
+            // Hash what is actually there now rather than assuming
+            // it still matches the reused hash: if the content
+            // changed while the metadata was put back, the index
+            // should point at the new content, not fail or lie.
+            content_hash = hash_file(file_path, file_size, run.store.chunk_size)?
+            newly_stored = put_blob_file_reporting_newly_stored(run.store, file_path, content_hash, file_size, run.unique_suffix)?
+        }
+    }
+    if content_hash.is_empty() {
+        // Hash first, streaming; storing deflates only if the store
+        // does not already have good content under that hash, so
+        // duplicates cost a hash and nothing more. This path also
+        // covers --check-hash, where an unchanged file is re-hashed
+        // and its blob checked and healed if corrupt or missing.
+        content_hash = hash_file(file_path, file_size, run.store.chunk_size)?
+        newly_stored = put_blob_file_reporting_newly_stored(run.store, file_path, content_hash, file_size, run.unique_suffix)?
+    }
     stats.files += 1
     stats.bytes += file_size
     if newly_stored {
         stats.stored_files += 1
         stats.stored_bytes += file_size
     }
-    let file_ctime = iso_millis(file_stat.changed)
-    let file_mtime = iso_millis(file_stat.modified)
     append_entry(mut index_text, Entry {
         kind: "F",
         mode: octal(file_stat.mode.to_u64()),
@@ -220,11 +242,12 @@ pub fn backup_file(file_path: str, relative_path: str, mut run: BackupRun, mut s
         path: relative_path.clone(),
     })
     // Node's two-character indicator, then the full path, on stdout:
-    // a added, u updated, - unchanged; + blob newly stored,
-    // = blob already present, - unchanged so nothing stored.
-    // Excluded and skipped entries are not listed at all.
+    // a added, u updated, - unchanged and reused, c unchanged but
+    // re-hashed under --check-hash; + blob newly stored, = blob
+    // already present, - reused so nothing stored. Excluded and
+    // skipped entries are not listed at all.
     if run.verbose || run.terse {
-        let modified_indicator = file_modified_indicator(run.previous_entries.lookup("F:$relative_path"), file_size, file_ctime, file_mtime, run.previous_backup_time)
+        let modified_indicator = file_modified_indicator(previous_entry, file_size, file_ctime, file_mtime, run.previous_backup_time, run.check_hash)
         let stored_indicator = stored_indicator(modified_indicator, newly_stored)
         if run.verbose {
             std.sys.Stdio.write_out("$modified_indicator$stored_indicator ${join_path(run.source_dir, relative_path)}\n")?
@@ -266,9 +289,10 @@ pub fn scan_excluded_directory(directory: str, relative_path: str, mut run: Back
 // The previous backup is the newest timestamped index for this set,
 // as in Node's getLastBackup (current/running are not candidates).
 // Its entries are only comparable when it backed up the same source
-// directory; a different source means every file counts as added,
-// exactly as Node's full-path keys would miss. A malformed or
-// hand-edited line is ignored rather than failing the backup.
+// directory; a different source means every file counts as added
+// and is hashed afresh, exactly as Node's full-path keys would
+// miss. A malformed or hand-edited line is ignored rather than
+// failing the backup; that file is simply hashed again.
 pub fn load_previous_backup(destination: str, set_name: str, source_dir: str) -> (bool, str, Map<str, Entry>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let backups_dir = "$destination/backups"
     let index_file_prefix = "$set_name."
@@ -313,19 +337,46 @@ pub fn load_previous_backup(destination: str, set_name: str, source_dir: str) ->
     (true, previous_backup_time, previous_entries)
 }
 
-// Node's first indicator character for a file, from
-// lib/backup-source.js: a when the file was not in the previous
-// backup, - when size, ctime and mtime all match the previous entry
-// and it was not modified after that backup, u otherwise. Node also
-// has c for an unchanged file re-hashed under --check-hash, which
-// this rewrite does not have yet.
-pub fn file_modified_indicator(previous_entry: Option<Entry>, current_size: u64, current_ctime: str, current_mtime: str, previous_backup_time: str) -> str {
-    let .Some(previous) = previous_entry else { return "a" }
-    let unchanged_since_previous = previous.size == current_size
+// Whether a file can reuse its previous index entry without being
+// read, Node's sameAsLastBackup plus its mtime guard: size, ctime
+// and mtime all match the previous entry exactly, and the file was
+// not modified after that backup was taken. Mode and ownership are
+// not compared, as in Node; the new index entry still records the
+// current mode.
+pub fn file_unchanged_since_previous_backup(previous_entry: Option<Entry>, current_size: u64, current_ctime: str, current_mtime: str, previous_backup_time: str) -> bool {
+    let .Some(previous) = previous_entry else { return false }
+    previous.size == current_size
         && previous.ctime == current_ctime
         && previous.mtime == current_mtime
         && current_mtime <= previous_backup_time
-    if unchanged_since_previous {
+}
+
+// The hash to reuse for a file, when it is unchanged since the
+// previous backup and --check-hash was not given. .None means the
+// file must be hashed: it is new, changed, or being checked.
+pub fn hash_reused_from_previous_backup(previous_entry: Option<Entry>, current_size: u64, current_ctime: str, current_mtime: str, previous_backup_time: str, check_hash: bool) -> Option<str> {
+    if check_hash {
+        return .None
+    }
+    if !file_unchanged_since_previous_backup(previous_entry, current_size, current_ctime, current_mtime, previous_backup_time) {
+        return .None
+    }
+    let .Some(previous) = previous_entry else { return .None }
+    .Some(previous.hash.clone())
+}
+
+// Node's first indicator character for a file, from
+// lib/backup-source.js: a when the file was not in the previous
+// backup, - when it is unchanged and its hash was reused, c when it
+// is unchanged but was re-hashed under --check-hash, u otherwise.
+pub fn file_modified_indicator(previous_entry: Option<Entry>, current_size: u64, current_ctime: str, current_mtime: str, previous_backup_time: str, check_hash: bool) -> str {
+    if previous_entry.is_none() {
+        return "a"
+    }
+    if file_unchanged_since_previous_backup(previous_entry, current_size, current_ctime, current_mtime, previous_backup_time) {
+        if check_hash {
+            return "c"
+        }
         return "-"
     }
     "u"
@@ -346,10 +397,11 @@ pub fn directory_modified_indicator(has_previous_backup: bool, previous_entry: O
 }
 
 // Node's second indicator character: + when the blob was newly
-// stored, = when it was already in the store, - when the file is
-// unchanged and nothing was stored. A self-healing rewrite of a
-// missing or corrupt blob for an unchanged file shows -+, where
-// Node would not have noticed the blob was gone.
+// stored, = when it was already in the store, - when the hash was
+// reused and nothing was stored. A self-healing rewrite of a
+// missing blob on the reuse path shows -+, and of a corrupt blob
+// under --check-hash shows c+, where Node would not have noticed
+// the blob was gone or damaged.
 pub fn stored_indicator(modified_indicator: str, newly_stored: bool) -> str {
     if newly_stored {
         return "+"
@@ -372,10 +424,10 @@ test "verbose indicators" {
         path: "x.txt",
     }
     let backup_time = "2026-12-27T11:00:00.000Z"
-    assert file_modified_indicator(.None, 5, "2026-12-27T10:00:00.000Z", "2026-12-27T10:00:00.000Z", backup_time) == "a"
-    assert file_modified_indicator(.Some(previous_file.clone()), 5, "2026-12-27T10:00:00.000Z", "2026-12-27T10:00:00.000Z", backup_time) == "-"
-    assert file_modified_indicator(.Some(previous_file.clone()), 6, "2026-12-27T10:00:00.000Z", "2026-12-27T10:00:00.000Z", backup_time) == "u"
-    assert file_modified_indicator(.Some(previous_file.clone()), 5, "2026-12-27T10:00:00.000Z", "2026-12-27T12:00:00.000Z", backup_time) == "u"
+    assert file_modified_indicator(.None, 5, "2026-12-27T10:00:00.000Z", "2026-12-27T10:00:00.000Z", backup_time, false) == "a"
+    assert file_modified_indicator(.Some(previous_file.clone()), 5, "2026-12-27T10:00:00.000Z", "2026-12-27T10:00:00.000Z", backup_time, false) == "-"
+    assert file_modified_indicator(.Some(previous_file.clone()), 6, "2026-12-27T10:00:00.000Z", "2026-12-27T10:00:00.000Z", backup_time, false) == "u"
+    assert file_modified_indicator(.Some(previous_file.clone()), 5, "2026-12-27T10:00:00.000Z", "2026-12-27T12:00:00.000Z", backup_time, false) == "u"
     assert directory_modified_indicator(false, .None, "2026-12-27T10:00:00.000Z", backup_time) == "a"
     assert directory_modified_indicator(true, .None, "2026-12-27T10:00:00.000Z", backup_time) == "-"
     assert directory_modified_indicator(true, .Some(previous_file.clone()), "2026-12-27T12:00:00.000Z", backup_time) == "u"
@@ -386,4 +438,45 @@ test "verbose indicators" {
     assert stored_indicator("u", false) == "="
     assert stored_indicator("-", false) == "-"
     assert stored_indicator("-", true) == "+"
+    assert stored_indicator("c", false) == "="
+    assert stored_indicator("c", true) == "+"
+}
+
+test "incremental reuse matching" {
+    let previous_file = Entry {
+        kind: "F",
+        mode: "100644",
+        ctime: "2026-12-27T10:00:00.000Z",
+        mtime: "2026-12-27T10:00:00.000Z",
+        size: 5,
+        hash: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        variant: 0,
+        path: "x.txt",
+    }
+    let backup_time = "2026-12-27T11:00:00.000Z"
+    // Exact size, ctime and mtime match, modified before the
+    // previous backup: reuse.
+    assert file_unchanged_since_previous_backup(.Some(previous_file.clone()), 5, "2026-12-27T10:00:00.000Z", "2026-12-27T10:00:00.000Z", backup_time)
+    // No previous entry: nothing to reuse.
+    assert !file_unchanged_since_previous_backup(.None, 5, "2026-12-27T10:00:00.000Z", "2026-12-27T10:00:00.000Z", backup_time)
+    // Any one field differing defeats reuse.
+    assert !file_unchanged_since_previous_backup(.Some(previous_file.clone()), 6, "2026-12-27T10:00:00.000Z", "2026-12-27T10:00:00.000Z", backup_time)
+    assert !file_unchanged_since_previous_backup(.Some(previous_file.clone()), 5, "2026-12-27T10:00:01.000Z", "2026-12-27T10:00:00.000Z", backup_time)
+    assert !file_unchanged_since_previous_backup(.Some(previous_file.clone()), 5, "2026-12-27T10:00:00.000Z", "2026-12-27T10:00:01.000Z", backup_time)
+    // Metadata matches but the file was modified after the previous
+    // backup was taken (times put back by hand): no reuse.
+    let early_backup_time = "2026-12-27T09:00:00.000Z"
+    assert !file_unchanged_since_previous_backup(.Some(previous_file.clone()), 5, "2026-12-27T10:00:00.000Z", "2026-12-27T10:00:00.000Z", early_backup_time)
+    // --check-hash turns an unchanged file's indicator from - to c,
+    // and changes nothing for added or updated files.
+    assert file_modified_indicator(.Some(previous_file.clone()), 5, "2026-12-27T10:00:00.000Z", "2026-12-27T10:00:00.000Z", backup_time, true) == "c"
+    assert file_modified_indicator(.None, 5, "2026-12-27T10:00:00.000Z", "2026-12-27T10:00:00.000Z", backup_time, true) == "a"
+    assert file_modified_indicator(.Some(previous_file.clone()), 6, "2026-12-27T10:00:00.000Z", "2026-12-27T10:00:00.000Z", backup_time, true) == "u"
+    // The reused hash is the previous entry's, and --check-hash or
+    // any change means no reuse.
+    let .Some(reused_hash) = hash_reused_from_previous_backup(.Some(previous_file.clone()), 5, "2026-12-27T10:00:00.000Z", "2026-12-27T10:00:00.000Z", backup_time, false) else { assert false }
+    assert reused_hash == previous_file.hash
+    assert hash_reused_from_previous_backup(.Some(previous_file.clone()), 5, "2026-12-27T10:00:00.000Z", "2026-12-27T10:00:00.000Z", backup_time, true).is_none()
+    assert hash_reused_from_previous_backup(.Some(previous_file.clone()), 6, "2026-12-27T10:00:00.000Z", "2026-12-27T10:00:00.000Z", backup_time, false).is_none()
+    assert hash_reused_from_previous_backup(.None, 5, "2026-12-27T10:00:00.000Z", "2026-12-27T10:00:00.000Z", backup_time, false).is_none()
 }
