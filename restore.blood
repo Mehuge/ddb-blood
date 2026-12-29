@@ -38,44 +38,208 @@ pub fn parent_path(path: str) -> str {
     std.text.join(components.slice(0, components.len() - 1), "/")
 }
 
+// Where a restore writes: --output when given (--force is then
+// irrelevant, as in Node ddb), otherwise the SOURCE root recorded
+// in the index, and only under --force. .None means neither was
+// available: no --output and no recorded root to force over.
+pub fn restore_output_root(output_dir: str, source_root: str, force: bool) -> Option<str> {
+    if !output_dir.is_empty() {
+        return .Some(output_dir.clone())
+    }
+    if force && !source_root.is_empty() {
+        return .Some(source_root.clone())
+    }
+    .None
+}
+
+// The permission bits an index mode asks for. The index mode is
+// octal including file-type bits (100644, 40755); only the low
+// twelve bits are permissions. Directories also get owner execute,
+// as Node ddb's mkdir mode|0o100 does, so a restored directory is
+// always enterable by its owner.
+pub fn entry_permission_bits(entry: Entry, is_directory: bool) -> u32 {
+    let permission_bits = octal_mode_value(entry.mode) & 0o7777
+    if is_directory {
+        return permission_bits | 0o100
+    }
+    permission_bits
+}
+
+pub fn octal_mode_value(mode: str) -> u32 {
+    let value: u32 = 0
+    for digit_index in 0..mode.len() {
+        value = value * 8 + (mode.byte(digit_index) - 48).to_u32()
+    }
+    value
+}
+
+// Set a restored file or directory's mode and times from its index
+// entry, as Node ddb's chstat does: permission bits, atime now,
+// mtime from the entry. Ownership is not restored (uid/gid are not
+// recorded). Mode and times are best-effort in the Node sense: a
+// permission failure is reported on stderr and the restore carries
+// on, because the content is already safely in place. On Windows
+// std.sys.set_file_mode maps the write bits to the read-only
+// attribute for files and is a no-op for directories, so mode
+// restore there is only the read-only bit; times still apply.
+pub fn apply_entry_mode_and_mtime(path: str, entry: Entry, is_directory: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.Malformed } {
+    let modified_time = std.time.parse_rfc3339(entry.mtime)?
+    set_mode_reporting_failure(path, entry_permission_bits(entry, is_directory))
+    let times_set = try std.sys.Fs.set_times(path, .Now, .At { value: modified_time })
+    if times_set is .Err(_) {
+        std.sys.Stdio.eprintln("error: could not set times on $path")
+    }
+}
+
+priv fn set_mode_reporting_failure(path: str, permission_bits: u32) needs { std.sys.Fs, std.sys.Stdio } {
+    let opened = try std.sys.Fs.open(path, .Read)
+    match move opened {
+        .Ok(file) => set_open_file_mode_reporting_failure(path, move file, permission_bits),
+        .Err(_) => std.sys.Stdio.eprintln("error: could not set mode on $path"),
+    }
+}
+
+priv fn set_open_file_mode_reporting_failure(path: str, move file: std.os.Fd, permission_bits: u32) needs { std.sys.Fs, std.sys.Stdio } {
+    defer std.sys.Fs.close_quiet(move file)
+    let mode_set = try std.sys.set_file_mode(file, permission_bits)
+    if mode_set is .Err(_) {
+        std.sys.Stdio.eprintln("error: could not set mode on $path")
+    }
+}
+
+// What is already sitting at a file's restore target.
+@derive(Copy)
+pub enum TargetFileState {
+    // Missing, the wrong size, or different content: restore it.
+    NeedsRestore,
+    // Same size and same hash as the index entry: leave the
+    // content alone, just fix mode and times.
+    Unchanged,
+    // Present but not readable (Node ddb logs the error and skips
+    // the file rather than overwriting something it cannot read).
+    SkipUnreadable,
+}
+
+// Hash the existing target file in full, as Node ddb does, so a
+// re-restore over an up-to-date tree rewrites nothing. A fresh
+// restore hashes nothing: missing targets, and targets whose size
+// already differs, need no hash to decide.
+pub fn target_file_state(store: Store, entry: Entry, target_path: str) -> TargetFileState needs { std.sys.Fs } fails { std.sys.IoError } {
+    let existing = try std.sys.Fs.stat(target_path)
+    let existing_stat = match existing {
+        .Ok(stat) => stat,
+        .Err(error) => return target_state_for_read_error(move error)?,
+    }
+    if !(existing_stat.kind is .File) {
+        return .NeedsRestore
+    }
+    if existing_stat.len != entry.size {
+        return .NeedsRestore
+    }
+    let existing_hash = try hash_file(target_path, entry.size, store.chunk_size)
+    let hash = match existing_hash {
+        .Ok(hash) => hash,
+        .Err(error) => return target_state_for_read_error(move error)?,
+    }
+    if hash == entry.hash {
+        return .Unchanged
+    }
+    .NeedsRestore
+}
+
+priv fn target_state_for_read_error(move error: std.sys.IoError) -> TargetFileState fails { std.sys.IoError } {
+    if error.kind is .NotFound {
+        return .NeedsRestore
+    }
+    if error.kind is .NotPermitted {
+        return .SkipUnreadable
+    }
+    fail error
+}
+
 pub fn restore(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     if !is_safe_instance_name(options.set_name) || !is_safe_instance_name(options.when) {
         std.sys.Stdio.eprintln("error: unsafe set name or instance stamp")
         return 2
     }
     let .Some(store) = require_store(options.destination, false)? else { return 1 }
+    if options.output_dir.is_empty() && !options.force {
+        std.sys.Stdio.eprintln("error: cowardly refusing to restore backup over source, use either --output or --force")
+        return 1
+    }
     let index = read_index(options.destination, options.set_name, options.when)?
-    std.sys.Fs.make_dir_all(options.output_dir)?
+    let .Some(output_root) = restore_output_root(options.output_dir, index.source_root, options.force) else {
+        std.sys.Stdio.eprintln("error: missing root (corrupt instance?) use --output to override")
+        return 1
+    }
+    std.sys.Fs.make_dir_all(output_root)?
     let unique_suffix = "${instance_stamp(std.sys.Clock.wall())}"
     let restored_count: u64 = 0
+    let unchanged_count: u64 = 0
+    let skipped_count: u64 = 0
     let corrupt_count: u64 = 0
+    // Directory mode and mtime are applied after every child is in
+    // place, deepest first, because writing a child bumps its
+    // parent directory's mtime. Node ddb never restores directory
+    // times at all; this is the cheap improvement on it.
+    let directory_entries: Vec<Entry> = []
     for entry in index.entries {
+        if path_is_ignored(entry.path, entry.kind == "D", options.filter_rules) {
+            continue
+        }
+        let target_path = join_path(output_root, entry.path)
         if entry.kind == "D" {
             if options.verbose {
-                std.sys.Stdio.write_out("${join_path(options.output_dir, entry.path)}\n")?
+                std.sys.Stdio.write_out("$target_path\n")?
             }
-            std.sys.Fs.make_dir_all(join_path(options.output_dir, entry.path))?
+            std.sys.Fs.make_dir_all(target_path)?
+            directory_entries.push(entry.clone())
+            continue
+        }
+        let target_state = target_file_state(store, entry, target_path)?
+        if target_state is .SkipUnreadable {
+            std.sys.Stdio.eprintln("error: could not read existing file $target_path, skipping")
+            skipped_count += 1
+            continue
+        }
+        if target_state is .Unchanged {
+            apply_entry_mode_and_mtime(target_path, entry, false)?
+            std.sys.Stdio.write_out("$target_path not changed\n")?
+            unchanged_count += 1
             continue
         }
         if options.verbose {
-            std.sys.Stdio.write_out("${join_path(options.output_dir, entry.path)}\n")?
+            std.sys.Stdio.write_out("$target_path\n")?
         }
         let parent = parent_path(entry.path)
         if !parent.is_empty() {
-            std.sys.Fs.make_dir_all(join_path(options.output_dir, parent))?
+            std.sys.Fs.make_dir_all(join_path(output_root, parent))?
         }
         // Inflates via a temporary file beside the target, renamed
         // into place only if the blob hashes correctly, so a corrupt
-        // blob leaves no partial file behind.
-        let blob_outcome = inflate_blob(store, entry.hash, entry.size, .Some(join_path(options.output_dir, entry.path)), unique_suffix)?
+        // blob leaves no partial file behind. Files not in the
+        // index are never touched: an in-place --force restore
+        // overwrites listed paths only.
+        let blob_outcome = inflate_blob(store, entry.hash, entry.size, .Some(target_path.clone()), unique_suffix)?
         if blob_outcome is .Good {
+            apply_entry_mode_and_mtime(target_path, entry, false)?
             restored_count += 1
             continue
         }
         std.sys.Stdio.eprintln("CORRUPT ${entry.hash} ${entry.path}")
         corrupt_count += 1
     }
-    std.sys.Stdio.write_out("Restored $restored_count files to ${options.output_dir}, $corrupt_count corrupt.\n")?
+    let directories_remaining = directory_entries.len()
+    while directories_remaining > 0 {
+        directories_remaining -= 1
+        let directory_entry = directory_entries[directories_remaining]
+        apply_entry_mode_and_mtime(join_path(output_root, directory_entry.path), directory_entry, true)?
+    }
+    let summary = "Restored $restored_count files to $output_root, $unchanged_count unchanged, $corrupt_count corrupt"
+    if skipped_count > 0 {
+        summary.push(", $skipped_count skipped")
+    }
+    std.sys.Stdio.write_out("$summary.\n")?
     if corrupt_count > 0 {
         return 1
     }
@@ -125,4 +289,53 @@ test "parent path" {
     assert parent_path("a/b/c.txt") == "a/b"
     assert parent_path("c.txt") == ""
     assert parent_path("") == ""
+}
+
+test "restore output root" {
+    let .Some(output) = restore_output_root("/out", "/source", false) else { assert false }
+    assert output == "/out"
+    let .Some(output_with_force) = restore_output_root("/out", "/source", true) else { assert false }
+    assert output_with_force == "/out"
+    let .Some(forced_source) = restore_output_root("", "/source", true) else { assert false }
+    assert forced_source == "/source"
+    assert restore_output_root("", "/source", false).is_none()
+    assert restore_output_root("", "", true).is_none()
+}
+
+test "entry permission bits" {
+    let file_entry = Entry {
+        kind: "F",
+        mode: "100644",
+        ctime: "2026-12-27T10:00:00.000Z",
+        mtime: "2026-12-27T10:00:00.000Z",
+        size: 5,
+        hash: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        variant: 0,
+        path: "x.txt",
+    }
+    assert octal_mode_value("100644") == 0o100644
+    assert entry_permission_bits(file_entry, false) == 0o644
+    let directory_entry = Entry {
+        kind: "D",
+        mode: "40750",
+        ctime: "2026-12-27T10:00:00.000Z",
+        mtime: "2026-12-27T10:00:00.000Z",
+        size: 0,
+        hash: "-",
+        variant: 0,
+        path: "sub",
+    }
+    assert entry_permission_bits(directory_entry, true) == 0o750
+    // A directory mode without owner execute gains it, as in Node.
+    let unenterable_directory = Entry {
+        kind: "D",
+        mode: "40644",
+        ctime: "2026-12-27T10:00:00.000Z",
+        mtime: "2026-12-27T10:00:00.000Z",
+        size: 0,
+        hash: "-",
+        variant: 0,
+        path: "sub",
+    }
+    assert entry_permission_bits(unenterable_directory, true) == 0o744
 }

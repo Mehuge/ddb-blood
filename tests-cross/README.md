@@ -37,8 +37,10 @@ nested dirs, spaces and unicode in names), large files (3 MB random +
 ~4 MB compressible), dedup and second-backup-stores-nothing,
 excludes/includes (`**/*.log`, include override, bare name root-only
 vs `**/name` any depth), verbose `a+`/`a=`/`u+`/`--` indicators, incremental reuse and
-`--check-hash` (`--`/`c=`/`u=`/`u+`),
-modified/added/removed between backups, multiple sets and
+`--check-hash` (`--`/`c=`/`u=`/`u+`), restore mode/mtime (files and
+directories), restore skip-unchanged/heal-changed, restore
+`--force` over the source (and refusal without it), restore
+filtering, modified/added/removed between backups, multiple sets and
 `--when` instances, corrupt blob detection, missing blob detection,
 rerun self-heals missing and truncated blobs, kill-mid-backup then
 rerun, hand-restore a blob with gzip, index human-readability.
@@ -68,6 +70,10 @@ match Node and the former XFAIL removed.
   Blood checks the existing blob under `--check-hash`, rewrites
   it, and heals. The kill-based case is timing-dependent (XPASS
   when the kill lands harmlessly).
+- **Node, directory mtimes:** Node sets directory mode only when
+  creating the directory and never restores directory mtimes.
+  Blood applies directory mode and mtime after the children,
+  deepest first.
 - **Node verify exit code:** verify prints `ERROR ...` / Damaged /
   Missing counts but exits 0. The suite treats the report as
   detection; Blood exits 1.

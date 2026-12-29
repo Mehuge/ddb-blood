@@ -92,7 +92,10 @@ pub fn is_iso_timestamp(text: str) -> bool {
 }
 
 pub fn is_octal_mode(mode: str) -> bool {
-    if mode.is_empty() {
+    // A stat mode is at most six octal digits (file type plus
+    // permission bits, e.g. 100644); longer is a corrupt index, and
+    // rejecting it here keeps octal parsing from overflowing.
+    if mode.is_empty() || mode.len() > 6 {
         return false
     }
     for character_index in 0..mode.len() {
@@ -195,4 +198,5 @@ test "malformed entry lines are rejected" {
     assert parse_entry("F ::100644 2026-12-27T10:00:00.000Z 2026-12-27T10:00:00.000Z - 5 $hash 0 \"../x.txt\"").is_none()
     assert parse_entry("F ::100644 2026-12-27T10:00:00.000Z 2026-12-27T10:00:00.000Z - 5 $hash 0 \"\"").is_none()
     assert parse_entry("D ::40755 2026-12-27T10:00:00.000Z 2026-12-27T10:00:00.000Z - 9 abc 0 \"dir\"").is_none()
+    assert parse_entry("F ::1000644 2026-12-27T10:00:00.000Z 2026-12-27T10:00:00.000Z - 5 $hash 0 \"x.txt\"").is_none()
 }

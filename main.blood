@@ -4,7 +4,7 @@ pub fn usage() -> str {
     """
 ddb (Blood rewrite, local hash-v5 only)
   ddb backup  DEST --source SRC [--set-name NAME] [--exclude PATTERN] [--include PATTERN]... [--deep-scan] [--check-hash] [--verbose] [--terse]
-  ddb restore DEST --output DIR [--set-name NAME] [--when current|STAMP] [--verbose]
+  ddb restore DEST [--output DIR] [--force] [--set-name NAME] [--when current|STAMP] [--exclude PATTERN] [--include PATTERN]... [--verbose]
   ddb verify  DEST [--set-name NAME] [--when current|STAMP] [--verbose]
 """
 }
@@ -21,6 +21,7 @@ pub struct Options {
     pub verbose: bool
     pub terse: bool
     pub check_hash: bool
+    pub force: bool
 }
 
 // .None means the arguments were not understood: an unknown flag, a flag
@@ -40,6 +41,7 @@ pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
         verbose: false,
         terse: false,
         check_hash: false,
+        force: false,
     }
     let argument_index: u64 = 0
     while argument_index < arguments.len() {
@@ -61,6 +63,11 @@ pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
         }
         if argument == "--check-hash" {
             options.check_hash = true
+            argument_index += 1
+            continue
+        }
+        if argument == "--force" {
+            options.force = true
             argument_index += 1
             continue
         }
@@ -125,8 +132,8 @@ pub fn run(arguments: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys
         })?
     }
     if options.command == "restore" {
-        if options.destination.is_empty() || options.output_dir.is_empty() {
-            std.sys.Stdio.eprintln("error: restore needs DEST --output DIR")
+        if options.destination.is_empty() {
+            std.sys.Stdio.eprintln("error: restore needs DEST")
             return 2
         }
         return restore(options)?
@@ -149,7 +156,7 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
 }
 
 test "parse args" {
-    let .Some(options) = parse_args(["backup", "/dest", "--source", "/src", "--exclude", "*.log", "--include", "keep.log", "--deep-scan", "--verbose", "--terse", "--check-hash"]) else { assert false }
+    let .Some(options) = parse_args(["backup", "/dest", "--source", "/src", "--exclude", "*.log", "--include", "keep.log", "--deep-scan", "--verbose", "--terse", "--check-hash", "--force"]) else { assert false }
     assert options.command == "backup"
     assert options.source_dir == "/src"
     assert options.destination == "/dest"
@@ -165,6 +172,7 @@ test "parse args" {
     assert options.verbose
     assert options.terse
     assert options.check_hash
+    assert options.force
 }
 
 test "parse args rejects nonsense" {

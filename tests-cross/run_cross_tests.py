@@ -41,6 +41,7 @@ import os
 import random
 import re
 import shlex
+import stat as stat_module
 import shutil
 import subprocess
 import sys
@@ -786,6 +787,174 @@ def case_index_is_human_readable(context, impl):
           "STATUS line missing (%s)" % impl.name)
 
 
+
+# A fixed past time for mode/mtime cases: 2020-01-02T03:04:05Z.
+FIXED_MTIME = 1577934245
+
+
+def set_mode_and_mtime(path, mode, mtime=FIXED_MTIME):
+    if os.name != "nt":
+        os.chmod(path, mode)
+    os.utime(path, (mtime, mtime))
+
+
+def check_mode_and_mtime(path, mode, what, mtime=FIXED_MTIME):
+    actual = path.stat()
+    check(int(actual.st_mtime) == mtime,
+          "%s: mtime %d, expected %d" % (what, int(actual.st_mtime), mtime))
+    if os.name != "nt":
+        actual_mode = stat_module.S_IMODE(actual.st_mode)
+        check(actual_mode == mode,
+              "%s: mode %o, expected %o" % (what, actual_mode, mode))
+
+
+def case_restore_mode_and_mtime(context, impl):
+    """Restored files get the mode and mtime recorded in the index."""
+    case_dir = context.fresh_dir("mode-mtime-" + impl.name)
+    source = case_dir / "source"
+    write_file(source / "private.txt", "private\n")
+    write_file(source / "tool.sh", "#!/bin/sh\ntrue\n")
+    set_mode_and_mtime(source / "private.txt", 0o640)
+    set_mode_and_mtime(source / "tool.sh", 0o755)
+    destination = case_dir / "destination"
+    impl.backup(destination, source)
+    restored = case_dir / "restored"
+    impl.restore(destination, restored)
+    check_mode_and_mtime(restored / "private.txt", 0o640,
+                         "restored private.txt (%s)" % impl.name)
+    check_mode_and_mtime(restored / "tool.sh", 0o755,
+                         "restored tool.sh (%s)" % impl.name)
+
+
+def case_restore_directory_mode_and_mtime(context, impl):
+    """Restored directories get their recorded mode and mtime, set
+    after their children so writing children does not bump them.
+    Node ddb sets directory mode only at mkdir and never restores
+    directory mtimes, so this is a known divergence there."""
+    case_dir = context.fresh_dir("dir-mode-mtime-" + impl.name)
+    source = case_dir / "source"
+    write_file(source / "sub" / "deep" / "c.txt", "deep\n")
+    write_file(source / "sub" / "b.txt", "nested\n")
+    set_mode_and_mtime(source / "sub" / "deep", 0o700)
+    set_mode_and_mtime(source / "sub", 0o750)
+    destination = case_dir / "destination"
+    impl.backup(destination, source)
+    restored = case_dir / "restored"
+    impl.restore(destination, restored)
+    check_mode_and_mtime(restored / "sub", 0o750,
+                         "restored sub (%s)" % impl.name)
+    check_mode_and_mtime(restored / "sub" / "deep", 0o700,
+                         "restored sub/deep (%s)" % impl.name)
+
+
+def case_restore_skips_unchanged_and_heals_changed(context, impl):
+    """Re-restoring over an up-to-date tree rewrites nothing (the
+    existing files are hashed and reported not changed, with mode
+    and mtime still fixed up); a same-size tampered file is healed;
+    a file not in the index is left alone."""
+    case_dir = context.fresh_dir("skip-unchanged-" + impl.name)
+    source = case_dir / "source"
+    write_file(source / "a.txt", "alpha\n")
+    write_file(source / "sub" / "b.txt", "beta\n")
+    set_mode_and_mtime(source / "a.txt", 0o640)
+    destination = case_dir / "destination"
+    impl.backup(destination, source)
+    restored = case_dir / "restored"
+    impl.restore(destination, restored)
+
+    # Drift the mode and mtime without changing content.
+    if os.name != "nt":
+        os.chmod(restored / "a.txt", 0o600)
+    os.utime(restored / "a.txt", (FIXED_MTIME + 86400, FIXED_MTIME + 86400))
+    write_file(restored / "extra.txt", "not in the index\n")
+    again = impl.restore(destination, restored)
+    check("not changed" in again.stdout,
+          "re-restore (%s) did not report files not changed:\n%s"
+          % (impl.name, again.stdout))
+    check_mode_and_mtime(restored / "a.txt", 0o640,
+                         "re-restored a.txt (%s)" % impl.name)
+    check((restored / "extra.txt").read_text() == "not in the index\n",
+          "extra.txt was touched by re-restore (%s)" % impl.name)
+
+    # Same size, different content: the hash check must catch it.
+    write_file(restored / "a.txt", "ALPHA\n")
+    impl.restore(destination, restored)
+    check((restored / "a.txt").read_text() == "alpha\n",
+          "tampered a.txt was not healed (%s)" % impl.name)
+
+
+def case_restore_force_over_source(context, impl):
+    """Restore without --output is refused without --force; with
+    --force it writes over the recorded source root, overwriting
+    listed paths only; --output plus --force uses --output."""
+    case_dir = context.fresh_dir("force-" + impl.name)
+    source = case_dir / "source"
+    write_file(source / "a.txt", "alpha\n")
+    write_file(source / "sub" / "b.txt", "beta\n")
+    destination = case_dir / "destination"
+    impl.backup(destination, source)
+
+    refused = impl.run(["restore", destination])
+    check(refused.returncode != 0,
+          "restore over source without --force (%s) exited 0:\n%s\n%s"
+          % (impl.name, refused.stdout, refused.stderr))
+    check("cowardly refusing" in refused.stdout + refused.stderr,
+          "refusal (%s) lacks the cowardly-refusing message:\n%s\n%s"
+          % (impl.name, refused.stdout, refused.stderr))
+
+    write_file(source / "a.txt", "vandalised and longer\n")
+    (source / "sub" / "b.txt").unlink()
+    write_file(source / "extra.txt", "keep me\n")
+    forced = impl.run(["restore", destination, "--force"])
+    check(forced.returncode == 0,
+          "--force restore (%s) exited %d:\n%s\n%s"
+          % (impl.name, forced.returncode, forced.stdout, forced.stderr))
+    check((source / "a.txt").read_text() == "alpha\n",
+          "--force restore (%s) did not heal a.txt" % impl.name)
+    check((source / "sub" / "b.txt").read_text() == "beta\n",
+          "--force restore (%s) did not bring back sub/b.txt" % impl.name)
+    check((source / "extra.txt").read_text() == "keep me\n",
+          "--force restore (%s) touched a file not in the index" % impl.name)
+
+    output = case_dir / "output"
+    both = impl.run(["restore", destination,
+                     "--output", output, "--force"])
+    check(both.returncode == 0,
+          "--output --force restore (%s) exited %d:\n%s\n%s"
+          % (impl.name, both.returncode, both.stdout, both.stderr))
+    check((output / "a.txt").read_text() == "alpha\n"
+          and (output / "sub" / "b.txt").read_text() == "beta\n",
+          "--output --force restore (%s) wrote the wrong tree" % impl.name)
+    check(not (output / "extra.txt").exists(),
+          "--output --force restore (%s) invented extra.txt" % impl.name)
+
+
+def case_restore_filter(context, impl):
+    """Restore honours --exclude/--include patterns, last rule wins."""
+    case_dir = context.fresh_dir("restore-filter-" + impl.name)
+    source = case_dir / "source"
+    write_file(source / "a.txt", "alpha\n")
+    write_file(source / "sub" / "b.txt", "beta\n")
+    write_file(source / "sub" / "deep" / "c.txt", "deep\n")
+    destination = case_dir / "destination"
+    impl.backup(destination, source)
+
+    without_sub = case_dir / "without-sub"
+    impl.restore(destination, without_sub, extra=["--exclude", "sub/**"])
+    restored_files, _ = tree_snapshot(without_sub)
+    check(sorted(restored_files) == ["a.txt"],
+          "restore --exclude sub/** (%s) has %s, expected a.txt only"
+          % (impl.name, sorted(restored_files)))
+
+    only_a = case_dir / "only-a"
+    impl.restore(destination, only_a,
+                 extra=["--exclude", "**", "--include", "a.txt"])
+    restored_files, _ = tree_snapshot(only_a)
+    check(sorted(restored_files) == ["a.txt"],
+          "restore --exclude ** --include a.txt (%s) has %s, "
+          "expected a.txt only" % (impl.name, sorted(restored_files)))
+
+
 # --------------------------------------------------------------------------
 # Case registry and runner
 # --------------------------------------------------------------------------
@@ -805,6 +974,14 @@ CASES = [
     ("incremental reuse + check-hash", "single",
      case_incremental_reuse_and_check_hash),
     ("verify/restore verbose", "single", case_verify_restore_verbose),
+    ("restore mode and mtime", "single", case_restore_mode_and_mtime),
+    ("restore directory mode and mtime", "single",
+     case_restore_directory_mode_and_mtime),
+    ("restore skips unchanged, heals changed", "single",
+     case_restore_skips_unchanged_and_heals_changed),
+    ("restore --force over source", "single",
+     case_restore_force_over_source),
+    ("restore filter", "single", case_restore_filter),
     ("modified/added/removed between backups", "single",
      case_modified_and_removed_between_backups),
     ("multiple sets and instances", "single", case_multiple_sets_and_instances),
@@ -826,6 +1003,11 @@ CASES = [
 # expected behaviour. A failure there is reported as XFAIL (expected),
 # and a pass as XPASS so the divergence notice can be removed.
 KNOWN_DIVERGENCES = {
+    ("restore directory mode and mtime", "node"):
+        "Node sets directory mode only when creating the directory "
+        "(mkdir mode|0o100, subject to umask) and never restores "
+        "directory mtimes. Blood applies directory mode and mtime "
+        "after the children, deepest first",
     ("rerun self-heals missing blob", "node"):
         "Node's unchanged-file shortcut trusts the previous index and "
         "never checks the blob exists, so a deleted blob is not "

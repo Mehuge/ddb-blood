@@ -1,11 +1,13 @@
-# ddb in Blood — phases 1–3
+# ddb in Blood — phases 1–4
 
 A rewrite (not a line-by-line port) of [Mehuge/ddb](https://github.com/mehuge/ddb)
 — the original ddb, written in Node.js ("Node ddb" below) — in the
 [Blood](https://github.com/anomalyco/blood) language, binary compatible
 with the **hash-v5** store format. So far it is the sync local core only:
 `backup`, `restore`, `verify`, all streaming (phase 2), with
-incremental reuse of unchanged files (phase 3). No server, no
+incremental reuse of unchanged files (phase 3) and restore
+fidelity — mode, mtime, skip-unchanged, `--force` (phase 4).
+No server, no
 auth, no remote.
 
 > Blood is early pre-alpha and its crypto/TLS are unaudited. This is a
@@ -29,9 +31,10 @@ blood run -- restore /tmp/ddb-dest --output /tmp/ddb-out
 
 Options: `--set-name NAME` (default `default`), `--when current|STAMP`
 (restore/verify), `--exclude PATTERN` / `--include PATTERN` (repeatable,
-interleaved in argument order), `--deep-scan`, `--check-hash`,
-`--verbose` and `--terse` (backup only; `--verbose` also works on
-verify/restore, below).
+interleaved in argument order; backup and restore), `--deep-scan`,
+`--check-hash`, `--force` (restore, below), `--verbose` and
+`--terse` (backup only; `--verbose` also works on verify/restore,
+below).
 
 Include/exclude patterns follow Node ddb's `filter.js`: rules are
 evaluated in order, the last matching rule wins, and anything
@@ -109,6 +112,37 @@ a `SOURCE <root>` line, then `OK <hash> <variant> <size> <path>` per
 file (problems print `MISSING`/`CORRUPT` in the same shape, on stderr,
 and verify still exits non-zero). `restore --verbose` prints each
 directory and file path as it is restored, also as Node ddb does.
+
+Restore puts back each file's recorded mode and mtime (atime is set
+to now), as Node ddb's chstat does, and directory mode and mtime
+too, applied after the children, deepest first, so writing children
+does not bump a parent directory's mtime — Node ddb never restores
+directory times. Directory modes gain owner execute (`mode|0o100`,
+as Node ddb's mkdir does) so a restored directory is always
+enterable. Ownership is not restored: uid/gid are not recorded.
+Mode and times are best-effort in the Node sense — a permission
+failure is reported on stderr and the restore carries on, since the
+content is already in place. On Windows, mode restore is only the
+read-only attribute for files and a no-op for directories (that is
+what Blood's `std.sys.set_file_mode` maps to there); times still
+apply.
+
+A file already at the restore target with the same size is hashed
+in full, as Node ddb does; same hash means it is reported
+`<path> not changed` (always, not only under `--verbose`, as in
+Node ddb), its content is left alone, and only mode and mtime are
+fixed up. So re-restoring over an up-to-date tree rewrites nothing,
+at the cost of hashing every existing file; a fresh restore hashes
+nothing. A changed file is rewritten via the temporary-file rename,
+and files not in the index are never touched.
+
+Restore without `--output` writes over the SOURCE root recorded in
+the index and is refused without `--force` ("cowardly refusing to
+restore backup over source, use either --output or --force", exit
+1), as in Node ddb. With `--output` given, `--force` is irrelevant.
+An index with no SOURCE root and no `--output` is refused as
+corrupt. Restore honours `--exclude`/`--include` with the same
+pattern rules as backup, last matching rule wins.
 
 Backup prints a start line and a progress line about once a second
 (files/folders/bytes/stored/skipped) to stderr, and writes
@@ -193,8 +227,7 @@ python3 tests-cross/run_cross_tests.py --blood ./ddb --node "node /path/to/ddb/d
 
 - uid/gid written empty (`::100644`, as Node ddb does on Windows) — Blood's
   `Stat` does not expose them. Node ddb's parser accepts this.
-- Restore does not restore mode/mtime/ownership, and does not skip
-  unchanged files. Node ddb does both. Phase 4.
+- Ownership is not restored (uid/gid are not recorded, above).
 - Symlinks and special files are skipped (counted), as in Node ddb.
 - No `list`/`clean`/`rm`/`cat` (phase 5), no server/auth/remote
   (phase 6), no hash-v3/v4 (never).
@@ -250,14 +283,26 @@ cost. A corrupt-but-present blob is still only caught by
 Cross-suite after the change: 36 passed, 3 expected failures (known
 Node ddb divergences), 0 failed.
 
-### Phase 4 — restore fidelity
+### Phase 4 — restore fidelity (done 2026-12-29)
 
-Restore mtime (`std.sys.Fs.set_times`), skip files that are already
-unchanged at the destination, restore filtering by include/exclude
-pattern, and `--force` to restore to the original location. Mode restore
-is awkward: `std.sys.Fs` has no chmod, only Libc does, and Windows
-semantics differ — likely Unix-only best-effort. Ownership is probably
-never (uid/gid are not even recorded; see Known gaps).
+Restored files get their recorded mode (`std.sys.set_file_mode`,
+which masks the file-type bits) and mtime (`std.sys.Fs.set_times`,
+atime now), Node-faithful down to the `<path> not changed` line for
+files already up to date at the target — those are hashed in full
+and left alone apart from mode/mtime fix-up, so a re-restore
+rewrites nothing and a fresh restore hashes nothing. `--force`
+restores over the recorded SOURCE root, refused without it in Node
+ddb's words; `--output` plus `--force` uses `--output`. Restore
+filtering by include/exclude pattern is in, same rules as backup.
+One deliberate improvement on Node ddb: directory mode and mtime
+are restored after the children, deepest first (Node ddb sets
+directory mode only at mkdir and never restores directory times).
+Windows mode restore is the read-only attribute only, directories
+a no-op there; ownership is probably never (uid/gid are not even
+recorded; see Known gaps).
+
+Cross-suite after the change: 45 passed, 4 expected failures (known
+Node ddb divergences, now including directory mtimes), 0 failed.
 
 ### Phase 5 — `list` / `cat` / verify-all, then `clean` / `rm`
 
