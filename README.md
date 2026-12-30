@@ -533,8 +533,10 @@ least one key, or the server refuses to start:
 
 `allow` is optional; when present it must be non-empty and the
 peer address must match an entry (exact IPv4, IPv4 CIDR, `::1`,
-or `*`). On Windows the peer address is not available through
-std, so an allow list there only matches `*` — failing closed.
+or `*`). The peer address comes from getpeername on every
+platform; an unknown peer only matches `*`, failing closed.
+On Windows an IPv6 peer is not recognised, so `::1` allow
+entries do not match there — list `127.0.0.1` instead.
 Indexes live under `backups/<userid>/`, as Node lays them out;
 blobs are shared. Local commands read those userid
 subdirectories too, so a server-written (or migrated Node) store

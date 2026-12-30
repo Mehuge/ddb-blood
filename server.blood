@@ -125,12 +125,16 @@ pub fn load_auth_file(destination: str) -> Option<AuthFile> needs { std.sys.Fs, 
 }
 
 // Peer IPv4 address as text, "::1" for IPv6 loopback, "" when
-// unknown (Windows, where std has no peer-address call and the
-// FFI shape differs; an allow list there then only matches "*",
-// failing closed). getpeername through std's Libc binding.
+// unknown (an allow list then only matches "*", failing closed).
+// Windows goes through std.os.peer_addr, which wraps Winsock
+// getpeername and returns the IPv4 address in host byte order;
+// an IPv6 peer there is unknown, so "::1" allow entries do not
+// match on Windows. POSIX reads getpeername through std's Libc
+// binding so IPv6 loopback is recognised too.
 pub fn peer_address(socket: std.os.Fd) -> str needs { std.os.Libc } {
     if std.os.target() is .Windows {
-        return ""
+        let .Ok(peer) = try std.os.peer_addr(socket) else { return "" }
+        return ipv4_text(peer.to_u64())
     }
     if std.os.target() is .Wasm {
         return ""
@@ -162,6 +166,12 @@ pub fn peer_address(socket: std.os.Fd) -> str needs { std.os.Libc } {
     }
     let raw = address.addr
     "${raw & 255}.${(raw >> 8) & 255}.${(raw >> 16) & 255}.${(raw >> 24) & 255}"
+}
+
+// Host-byte-order IPv4 value as dotted text: 0x7f000001 is
+// "127.0.0.1". Inverse of ipv4_value.
+pub fn ipv4_text(value: u64) -> str {
+    "${(value >> 24) & 255}.${(value >> 16) & 255}.${(value >> 8) & 255}.${value & 255}"
 }
 
 pub fn ipv4_value(address: str) -> Option<u64> {
@@ -698,6 +708,15 @@ test "allow entry matching" {
     assert !allow_entry_matches("10.0.0.0/8", "::1")
     assert allow_entry_matches("::1", "::1")
     assert ipv4_value("256.0.0.1").is_none()
+}
+
+test "ipv4 text from host byte order value" {
+    assert ipv4_text(2130706433) == "127.0.0.1"
+    assert ipv4_text(3232235521) == "192.168.0.1"
+    assert ipv4_text(0) == "0.0.0.0"
+    assert ipv4_text(4294967295) == "255.255.255.255"
+    let .Some(loopback) = ipv4_value("127.0.0.1") else { assert false; return }
+    assert ipv4_text(loopback) == "127.0.0.1"
 }
 
 test "path segments decode" {
