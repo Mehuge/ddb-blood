@@ -3,10 +3,8 @@ Package {
     version: "0.1.0"
     entry: "ddb_blood.main"
     // The only C symbols reached directly: lstat through std's
-    // FsSys binding (to record uid/gid, which std.sys.Stat omits),
-    // chown through OwnershipSys in ownership.blood (to restore
-    // them), and getpeername through std's Libc binding (the peer
-    // address for the server allow list, which std.sys.Net omits).
-    // All libc, already linked; no new dependency.
-    ffi: Ffi { symbols: ["lstat", "chown", "getpeername"] }
+    // FsSys binding (to record uid/gid, which std.sys.Stat omits)
+    // and chown through OwnershipSys in ownership.blood (to
+    // restore them). Both libc, already linked; no new dependency.
+    ffi: Ffi { symbols: ["lstat", "chown"] }
 }

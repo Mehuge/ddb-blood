@@ -20,8 +20,8 @@ namespace ddb_blood
 //                              "allow": ["127.0.0.1", "192.168.0.0/16"]}}}
 //
 // allow is optional; when present it must be non-empty and the
-// peer address must match an entry (exact IPv4, IPv4 CIDR, "::1",
-// or "*" for any). Every endpoint except the version probe
+// peer address must match an entry (exact IPv4, IPv4 CIDR, or
+// "*" for any). Every endpoint except the version probe
 // requires a login token. There is no /dump.
 //
 // HTTP only, no TLS yet: trusted networks only. Access keys and
@@ -124,48 +124,13 @@ pub fn load_auth_file(destination: str) -> Option<AuthFile> needs { std.sys.Fs, 
     .Some(auth)
 }
 
-// Peer IPv4 address as text, "::1" for IPv6 loopback, "" when
-// unknown (an allow list then only matches "*", failing closed).
-// Windows goes through std.os.peer_addr, which wraps Winsock
-// getpeername and returns the IPv4 address in host byte order;
-// an IPv6 peer there is unknown, so "::1" allow entries do not
-// match on Windows. POSIX reads getpeername through std's Libc
-// binding so IPv6 loopback is recognised too.
+// Peer IPv4 address as text, "" when unknown (an allow list
+// then only matches "*", failing closed). std.os.peer_addr is
+// IPv4-only on every platform, so an IPv6 peer is unknown and
+// "::1" allow entries never match -- list "127.0.0.1" instead.
 pub fn peer_address(socket: std.os.Fd) -> str needs { std.os.Libc } {
-    if std.os.target() is .Windows {
-        let .Ok(peer) = try std.os.peer_addr(socket) else { return "" }
-        return ipv4_text(peer.to_u64())
-    }
-    if std.os.target() is .Wasm {
-        return ""
-    }
-    let address = std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0; 120] }
-    let length = std.os.SockLen { len: 128 }
-    let result = try std.os.Libc.getpeername(socket.borrow().raw_fd(), mut address, mut length)
-    if result is .Err(_) {
-        return ""
-    }
-    // Family: Linux stores it little-endian in the len byte (2 or
-    // 10), Darwin as len + family byte (AF_INET 2, AF_INET6 30).
-    let family = address.len.to_u64()
-    if address.family != 0 {
-        family = address.family.to_u64()
-    }
-    if family == 10 || family == 30 {
-        // sockaddr_in6 address bytes sit in the zero field.
-        let loopback = address.zero[15] == 1
-        for byte_index in 0..15 {
-            if address.zero[byte_index] != 0 {
-                loopback = false
-            }
-        }
-        if loopback {
-            return "::1"
-        }
-        return "ipv6"
-    }
-    let raw = address.addr
-    "${raw & 255}.${(raw >> 8) & 255}.${(raw >> 16) & 255}.${(raw >> 24) & 255}"
+    let .Ok(peer) = try std.os.peer_addr(socket) else { return "" }
+    ipv4_text(peer.to_u64())
 }
 
 // Host-byte-order IPv4 value as dotted text: 0x7f000001 is
@@ -705,8 +670,9 @@ test "allow entry matching" {
     assert allow_entry_matches("192.168.0.0/16", "192.168.7.9")
     assert !allow_entry_matches("192.168.0.0/16", "192.169.7.9")
     assert allow_entry_matches("10.0.0.0/8", "10.255.0.1")
-    assert !allow_entry_matches("10.0.0.0/8", "::1")
-    assert allow_entry_matches("::1", "::1")
+    assert !allow_entry_matches("10.0.0.0/8", "")
+    assert !allow_entry_matches("::1", "")
+    assert allow_entry_matches("*", "")
     assert ipv4_value("256.0.0.1").is_none()
 }
 

@@ -1567,7 +1567,7 @@ class RunningServer:
         self.destination.mkdir(parents=True, exist_ok=True)
         (self.destination / "auth.json").write_text(json.dumps(
             {"keys": {access_key: {"userid": "alice",
-                                   "allow": ["127.0.0.1", "::1"]}}}))
+                                   "allow": ["127.0.0.1"]}}}))
         self.access_key = access_key
         self.port = free_port()
         self.url = "http://127.0.0.1:%d/" % self.port
