@@ -183,10 +183,12 @@ as Node ddb's mkdir does) so a restored directory is always
 enterable. Ownership is not restored: uid/gid are not recorded.
 Mode and times are best-effort in the Node sense — a permission
 failure is reported on stderr and the restore carries on, since the
-content is already in place. On Windows, mode restore is only the
-read-only attribute for files and a no-op for directories (that is
-what Blood's `std.sys.set_file_mode` maps to there); times still
-apply.
+content is already in place. On Windows, file mode restore is only
+the read-only attribute (that is what Blood's
+`std.sys.set_file_mode` maps the write bits to there) and directory
+mode is skipped — Windows has no directory permission bits, and
+opening a directory to set them fails there. Times still apply to
+files and directories alike.
 
 A file already at the restore target with the same size is hashed
 in full, as Node ddb does; same hash means it is reported
@@ -358,9 +360,10 @@ filtering by include/exclude pattern is in, same rules as backup.
 One deliberate improvement on Node ddb: directory mode and mtime
 are restored after the children, deepest first (Node ddb sets
 directory mode only at mkdir and never restores directory times).
-Windows mode restore is the read-only attribute only, directories
-a no-op there; ownership is probably never (uid/gid are not even
-recorded; see Known gaps).
+Windows file mode restore is the read-only attribute only and
+directory mode is skipped there (opening a directory to set it
+fails on Windows; directory times still apply); ownership is
+probably never (uid/gid are not even recorded; see Known gaps).
 
 Cross-suite after the change: 45 passed, 4 expected failures (known
 Node ddb divergences, now including directory mtimes), 0 failed.

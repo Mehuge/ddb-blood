@@ -100,6 +100,21 @@ pub fn octal_mode_value(mode: str) -> u32 {
     value
 }
 
+// Whether setting mode applies to this entry on this platform.
+// Windows has no directory permission bits to set: std's
+// set_file_mode is a no-op for directories there, but reaching it
+// means opening the directory first, and opening a directory for
+// reading fails on Windows. So directory mode is skipped outright
+// on Windows rather than reported as an error on every directory.
+// Directory times still apply; set_times takes a path and opens
+// the directory correctly itself.
+pub fn mode_setting_applies(operating_system: std.os.Os, is_directory: bool) -> bool {
+    if is_directory && operating_system is .Windows {
+        return false
+    }
+    true
+}
+
 // Set a restored file or directory's mode and times from its index
 // entry, as Node ddb's chstat does: permission bits, atime now,
 // mtime from the entry. Ownership is not restored (uid/gid are not
@@ -107,11 +122,14 @@ pub fn octal_mode_value(mode: str) -> u32 {
 // permission failure is reported on stderr and the restore carries
 // on, because the content is already safely in place. On Windows
 // std.sys.set_file_mode maps the write bits to the read-only
-// attribute for files and is a no-op for directories, so mode
-// restore there is only the read-only bit; times still apply.
+// attribute for files, so file mode restore there is only the
+// read-only bit; directory mode is skipped (see
+// mode_setting_applies) and times still apply.
 pub fn apply_entry_mode_and_mtime(path: str, entry: Entry, is_directory: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.Malformed } {
     let modified_time = std.time.parse_rfc3339(entry.mtime)?
-    set_mode_reporting_failure(path, entry_permission_bits(entry, is_directory))
+    if mode_setting_applies(std.os.target(), is_directory) {
+        set_mode_reporting_failure(path, entry_permission_bits(entry, is_directory))
+    }
     let times_set = try std.sys.Fs.set_times(path, .Now, .At { value: modified_time })
     if times_set is .Err(_) {
         std.sys.Stdio.eprintln("error: could not set times on $path")
@@ -332,4 +350,14 @@ test "entry permission bits" {
         path: "sub",
     }
     assert entry_permission_bits(unenterable_directory, true) == 0o744
+}
+
+test "mode setting applies" {
+    // Files everywhere, directories except on Windows, where
+    // opening a directory to set its (nonexistent) mode fails.
+    assert mode_setting_applies(.Windows, false)
+    assert !mode_setting_applies(.Windows, true)
+    assert mode_setting_applies(.Linux, false)
+    assert mode_setting_applies(.Linux, true)
+    assert mode_setting_applies(.MacOs, true)
 }
