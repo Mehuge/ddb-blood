@@ -208,11 +208,11 @@ pub fn lowercased(text: str) -> str {
 
 pub fn trimmed(text: str) -> str {
     let start: u64 = 0
-    while start < text.len() && (text.byte(start) == 32 || text.byte(start) == 9) {
+    while start < text.len() && (text.byte(start) == 32 || text.byte(start) == 9 || text.byte(start) == 10 || text.byte(start) == 13) {
         start += 1
     }
     let end = text.len()
-    while end > start && (text.byte(end - 1) == 32 || text.byte(end - 1) == 9 || text.byte(end - 1) == 13) {
+    while end > start && (text.byte(end - 1) == 32 || text.byte(end - 1) == 9 || text.byte(end - 1) == 10 || text.byte(end - 1) == 13) {
         end -= 1
     }
     text[start..end].clone()
@@ -450,6 +450,11 @@ pub fn http_read_body_text(mut connection: HttpConnection, message: HttpMessage,
     .None
 }
 
+test "trimmed strips newlines" {
+    assert trimmed("token\n") == "token"
+    assert trimmed("  spaced \r\n") == "spaced"
+}
+
 test "hex count roundtrip" {
     assert hex_count(0) == "0"
     assert hex_count(255) == "ff"
@@ -465,4 +470,74 @@ test "lowercased and trimmed" {
     assert lowercased("Content-Length") == "content-length"
     assert trimmed("  chunked \t") == "chunked"
     assert trimmed("") == ""
+}
+
+// A body being consumed as a framed stream (v2 batch put: header
+// lines interleaved with exact-length blob bytes). Buffered holds
+// body bytes read ahead of the frame boundary.
+pub struct HttpBodyStream {
+    pub reader: HttpBodyReader
+    pub buffered: Vec<u8>
+}
+
+pub fn http_body_stream(message: HttpMessage) -> HttpBodyStream {
+    HttpBodyStream { reader: http_body_reader(message, false), buffered: [] }
+}
+
+priv fn http_body_fill(mut connection: HttpConnection, mut stream: HttpBodyStream) -> bool needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let chunk = http_read_body_chunk(mut connection, mut stream.reader)?
+    if chunk.is_empty() {
+        return false
+    }
+    stream.buffered.push_bytes(chunk)
+    true
+}
+
+// One LF-terminated frame header line, .None at end of body.
+pub fn http_body_read_line(mut connection: HttpConnection, mut stream: HttpBodyStream) -> Option<str> needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    while true {
+        let newline_at = std.bytes.find_byte(stream.buffered, 0, stream.buffered.len(), 10)
+        if newline_at < stream.buffered.len() {
+            let line_end = newline_at
+            if line_end > 0 && stream.buffered[line_end - 1] == 13 {
+                line_end -= 1
+            }
+            let line = std.text.from_utf8_slice(stream.buffered[0..line_end])?
+            let remaining: Vec<u8> = []
+            remaining.push_bytes(stream.buffered[newline_at + 1..stream.buffered.len()])
+            stream.buffered = remaining
+            return .Some(line)
+        }
+        if stream.buffered.len() > largest_http_headers {
+            return .None
+        }
+        if !http_body_fill(mut connection, mut stream)? {
+            return .None
+        }
+    }
+    .None
+}
+
+// Exactly count body bytes into a file, streaming. False when the
+// body ends early (aborted upload): the caller discards the file.
+pub fn http_body_read_exact_to_file(mut connection: HttpConnection, mut stream: HttpBodyStream, count: u64, move file: std.os.Fd) -> bool needs { std.sys.Fs, std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    defer std.sys.Fs.close_quiet(move file)
+    let remaining = count
+    while remaining > 0 {
+        if stream.buffered.is_empty() {
+            if !http_body_fill(mut connection, mut stream)? {
+                return false
+            }
+        }
+        let take = remaining
+        if take > stream.buffered.len() {
+            take = stream.buffered.len()
+        }
+        std.sys.Fs.write_all(file, stream.buffered[0..take])?
+        let rest: Vec<u8> = []
+        rest.push_bytes(stream.buffered[take..stream.buffered.len()])
+        stream.buffered = rest
+        remaining -= take
+    }
+    true
 }

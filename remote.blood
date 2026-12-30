@@ -187,7 +187,7 @@ priv fn connect_remote_v1(options: Options, move destination: RemoteDestination)
         std.sys.Stdio.eprintln("error: ${destination.display} does not speak v2 (--require-v2 given, not falling back to the Node v1 protocol)")
         return .None
     }
-    std.sys.Stdio.eprintln("warning: ${destination.display} is a Node ddb (v1) server; using the v1 protocol with its limits (no remote cat/rm, clean deletes immediately, uploads not hash-checked by the server)")
+    std.sys.Stdio.eprintln("warning: ${destination.display} did not accept a v2 login; falling back to the Node ddb (v1) protocol with its limits (no remote cat/rm, clean deletes immediately, uploads not hash-checked by the server)")
     let session = RemoteSession { destination: destination.clone(), protocol: 1, token: "" }
     if options.access_key.is_empty() {
         return .Some(session)
@@ -200,7 +200,7 @@ priv fn connect_remote_v1(options: Options, move destination: RemoteDestination)
         return .None
     }
     if login_reply.status != 200 {
-        std.sys.Stdio.eprintln("error: access denied by ${session.destination.display} (wrong access key, or the server has no auth.json and wants no key)")
+        std.sys.Stdio.eprintln("error: access denied by ${session.destination.display} (wrong access key)")
         return .None
     }
     session.token = login_reply.reason.clone()
@@ -220,11 +220,11 @@ pub fn remote_logout(session: RemoteSession) needs { std.sys.Net, std.sys.Dns, s
 
 // Dispatch one remote command. Stage 1 speaks v1; v2 commands
 // arrive with the v2 server.
-pub fn remote_command(options: Options) -> u8 needs { std.sys.Fs, std.sys.FsSys, OwnershipSys, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+pub fn remote_command(options: Options) -> u8 needs { std.sys.Fs, std.sys.FsSys, OwnershipSys, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
     let .Some(session) = connect_remote(options)? else { return 1 }
     let exit_code: u8 = 1
     if session.protocol == 2 {
-        exit_code = remote_command_v2(options, session)
+        exit_code = remote_command_v2(options, session)?
     }
     if session.protocol == 1 {
         exit_code = remote_command_v1(options, session)?
@@ -806,11 +806,552 @@ test "url segment encoding" {
     assert url_segment("a/b") == "a%2fb"
 }
 
-// Stage 2 replaces this with the v2 client commands, alongside
-// the v2 server. Until then a v2 login can only succeed against a
-// server that does not exist yet, so this is unreachable in
-// practice; it fails loudly rather than pretending.
-priv fn remote_command_v2(options: Options, session: RemoteSession) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("error: ${session.destination.display} speaks v2, but this build has no v2 client commands yet")
-    1
+// ---- v2 client ----
+//
+// Backup is three requests however many files: batch has (every
+// candidate hash in one body), batch put (every missing blob as
+// framed gzip in one chunked body), then the whole index in one
+// POST, which the server stores only after checking every blob
+// it references is present and good. Restore/list/cat fetch
+// indexes and blobs; verify/clean/rm run on the server and
+// return their report text, with local preview semantics.
+
+priv fn remote_command_v2(options: Options, session: RemoteSession) -> u8 needs { std.sys.Fs, std.sys.FsSys, OwnershipSys, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    if options.command == "backup" {
+        return remote_backup_v2(options, session)?
+    }
+    if options.command == "restore" {
+        return remote_restore_v2(options, session)?
+    }
+    if options.command == "list" {
+        return remote_list_v2(options, session)?
+    }
+    if options.command == "verify" {
+        return remote_verify_v2(options, session)?
+    }
+    if options.command == "cat" {
+        return remote_cat_v2(options, session)?
+    }
+    if options.command == "clean" {
+        return remote_clean_v2(options, session)?
+    }
+    if options.command == "rm" {
+        return remote_rm_v2(options, session)?
+    }
+    std.sys.Stdio.eprintln(usage())
+    2
+}
+
+pub struct BlobCandidate {
+    pub file_path: str
+    pub hash: str
+    pub size: u64
+}
+
+pub struct RemoteBackupRunV2 {
+    pub source_dir: str
+    pub filter_rules: Vec<FilterRule>
+    pub deep_scan: bool
+    pub verbose: bool
+    pub terse: bool
+    pub check_hash: bool
+    pub has_previous_backup: bool
+    pub previous_backup_time: str
+    pub previous_entries: Map<str, Entry>
+    pub candidates: Map<str, BlobCandidate>
+}
+
+priv fn remote_fetch_index_v2(session: RemoteSession, set_name: str, when: str) -> Option<Index> needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let reply = remote_request(session, "GET", "/v2/index/${url_segment(set_name)}/${url_segment(when)}", .None)?
+    let .Some(index_reply) = reply else { return .None }
+    if index_reply.status != 200 {
+        return .None
+    }
+    .Some(parse_index_text(index_reply.body)?)
+}
+
+priv fn remote_backup_v2(options: Options, session: RemoteSession) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    let set_name = set_name_or_default(options)
+    if !is_safe_instance_name(set_name) {
+        std.sys.Stdio.eprintln("error: unsafe set name $set_name")
+        return 2
+    }
+    if options.source_dir.is_empty() {
+        std.sys.Stdio.eprintln("error: backup needs --source SRC")
+        return 2
+    }
+    let started_at = std.sys.Clock.now()
+    let previous_entries: Map<str, Entry> = Map.new()
+    let has_previous_backup = false
+    let previous_backup_time = ""
+    let previous_index = remote_fetch_index_v2(session, set_name, "current")?
+    if previous_index is .Some(index) {
+        has_previous_backup = true
+        // current has no stamp of its own; far-future sentinel, as
+        // over v1, so reuse rests on exact metadata match.
+        previous_backup_time = "9999-12-31T23:59:59.999Z"
+        if normalized_path(index.source_root) == normalized_path(options.source_dir) {
+            for entry in index.entries {
+                previous_entries.insert("${entry.kind}:${entry.path}", entry.clone())
+            }
+        }
+    }
+    let run = RemoteBackupRunV2 {
+        source_dir: options.source_dir.clone(),
+        filter_rules: options.filter_rules.clone(),
+        deep_scan: options.deep_scan,
+        verbose: options.verbose,
+        terse: options.terse,
+        check_hash: options.check_hash,
+        has_previous_backup: has_previous_backup,
+        previous_backup_time: previous_backup_time,
+        previous_entries: previous_entries,
+        candidates: Map.new(),
+    }
+    if !options.terse {
+        std.sys.Stdio.eprintln("Backing up ${options.source_dir} to ${session.destination.display} (set $set_name, v2)...")
+    }
+    let index_text = "V2 type mode ctime mtime - size hash variant path\nSOURCE ${options.source_dir}\n"
+    let stats = new_stats()
+    remote_walk_v2(options.source_dir, "", mut run, mut stats, mut index_text)?
+    // Batch has: one request for every candidate blob. The server
+    // answers with the missing-or-corrupt subset.
+    let has_body = ""
+    for hash in run.candidates.keys() {
+        let .Some(candidate) = run.candidates.lookup(hash) else { continue }
+        has_body.push("$hash ${candidate.size}\n")
+    }
+    let missing: Vec<BlobCandidate> = []
+    if !has_body.is_empty() {
+        let has_reply = remote_request(session, "POST", "/v2/has", .Some(has_body))?
+        let .Some(reply) = has_reply else {
+            std.sys.Stdio.eprintln("error: cannot reach ${session.destination.display}")
+            return 1
+        }
+        if reply.status != 200 {
+            std.sys.Stdio.eprintln("error: server refused the batch has check (${reply.status}): ${trimmed(reply.body)}")
+            return 1
+        }
+        for line in reply.body.lines() {
+            if line.is_empty() {
+                continue
+            }
+            let (hash, _size_text) = split_first(line)
+            let .Some(candidate) = run.candidates.lookup(hash) else { continue }
+            missing.push(candidate.clone())
+        }
+    }
+    if !missing.is_empty() {
+        if !remote_put_batch_v2(session, missing)? {
+            return 1
+        }
+        for candidate in missing {
+            stats.stored_files += 1
+            stats.stored_bytes += candidate.size
+        }
+    }
+    let elapsed_ms = (std.sys.Clock.now() - started_at) / 1000000
+    index_text.push("V2 STATUS OK ${stats_json(stats, elapsed_ms)}\n")
+    let stamp = instance_stamp(std.sys.Clock.wall())
+    let index_reply = remote_request(session, "POST", "/v2/backup/${url_segment(set_name)}/$stamp", .Some(index_text))?
+    let .Some(reply) = index_reply else {
+        std.sys.Stdio.eprintln("error: cannot reach ${session.destination.display}")
+        return 1
+    }
+    if reply.status != 200 {
+        std.sys.Stdio.eprintln("error: server refused the backup index (${reply.status}): ${trimmed(reply.body)}")
+        return 1
+    }
+    std.sys.Stdio.write_out("Backup $set_name complete. ${stats.files} files, ${stats.folders} folders, stored ${stats.stored_files} new blobs, skipped ${stats.skipped}.\n")?
+    0
+}
+
+priv fn remote_walk_v2(directory: str, relative_path: str, mut run: RemoteBackupRunV2, mut stats: Stats, mut index_text: str) needs { std.sys.Fs, std.sys.FsSys, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    let directory_stat = std.sys.Fs.stat(directory)?
+    stats.folders += 1
+    let directory_mtime = iso_millis(directory_stat.modified)
+    let directory_owner = recorded_owner(directory)?
+    append_entry(mut index_text, Entry {
+        kind: "D",
+        uid: directory_owner.uid,
+        gid: directory_owner.gid,
+        mode: octal(directory_stat.mode.to_u64()),
+        ctime: iso_millis(directory_stat.changed),
+        mtime: directory_mtime.clone(),
+        size: 0,
+        hash: "-",
+        variant: 0,
+        path: relative_path.clone(),
+    })
+    if run.verbose {
+        let modified_indicator = directory_modified_indicator(run.has_previous_backup, run.previous_entries.lookup("D:$relative_path"), directory_mtime, run.previous_backup_time)
+        std.sys.Stdio.write_out("$modified_indicator- ${join_path(run.source_dir, relative_path)}\n")?
+    }
+    let directory_entries = std.sys.Fs.list(directory)?
+    directory_entries.sort_by { left, right => std.text.cmp(left.name, right.name) }
+    for directory_entry in directory_entries {
+        let child_relative_path = join_path(relative_path, directory_entry.name)
+        let child_path = join_path(directory, directory_entry.name)
+        if path_is_ignored(child_relative_path, directory_entry.kind == .Dir, run.filter_rules) {
+            stats.skipped += 1
+            if run.deep_scan && directory_entry.kind == .Dir {
+                remote_scan_excluded_v2(child_path, child_relative_path, mut run, mut stats, mut index_text)?
+            }
+            continue
+        }
+        if directory_entry.kind == .Dir {
+            remote_walk_v2(child_path, child_relative_path, mut run, mut stats, mut index_text)?
+            continue
+        }
+        if directory_entry.kind == .File {
+            remote_backup_file_v2(child_path, child_relative_path, mut run, mut stats, mut index_text)?
+            continue
+        }
+        stats.skipped += 1
+    }
+}
+
+priv fn remote_scan_excluded_v2(directory: str, relative_path: str, mut run: RemoteBackupRunV2, mut stats: Stats, mut index_text: str) needs { std.sys.Fs, std.sys.FsSys, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    let directory_entries = std.sys.Fs.list(directory)?
+    directory_entries.sort_by { left, right => std.text.cmp(left.name, right.name) }
+    for directory_entry in directory_entries {
+        if directory_entry.kind != .Dir {
+            continue
+        }
+        let child_relative_path = join_path(relative_path, directory_entry.name)
+        let child_path = join_path(directory, directory_entry.name)
+        if path_is_ignored(child_relative_path, true, run.filter_rules) {
+            stats.skipped += 1
+            remote_scan_excluded_v2(child_path, child_relative_path, mut run, mut stats, mut index_text)?
+            continue
+        }
+        remote_walk_v2(child_path, child_relative_path, mut run, mut stats, mut index_text)?
+    }
+}
+
+priv fn remote_backup_file_v2(file_path: str, relative_path: str, mut run: RemoteBackupRunV2, mut stats: Stats, mut index_text: str) needs { std.sys.Fs, std.sys.FsSys, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno } {
+    let file_stat = std.sys.Fs.stat(file_path)?
+    let file_size = file_stat.len
+    let file_ctime = iso_millis(file_stat.changed)
+    let file_mtime = iso_millis(file_stat.modified)
+    let previous_entry = run.previous_entries.lookup("F:$relative_path")
+    let content_hash = ""
+    if hash_reused_from_previous_backup(previous_entry, file_size, file_ctime, file_mtime, run.previous_backup_time, run.check_hash) is .Some(reused_hash) {
+        content_hash = reused_hash
+    }
+    if content_hash.is_empty() {
+        content_hash = hash_file(file_path, file_size, default_chunk_size)?
+    }
+    // Every file is a candidate; batch has decides what actually
+    // uploads, including healing a missing/corrupt reused blob.
+    if run.candidates.lookup(content_hash).is_none() {
+        run.candidates.insert(content_hash.clone(), BlobCandidate { file_path: file_path.clone(), hash: content_hash.clone(), size: file_size })
+    }
+    stats.files += 1
+    stats.bytes += file_size
+    let file_owner = recorded_owner(file_path)?
+    append_entry(mut index_text, Entry {
+        kind: "F",
+        uid: file_owner.uid,
+        gid: file_owner.gid,
+        mode: octal(file_stat.mode.to_u64()),
+        ctime: file_ctime.clone(),
+        mtime: file_mtime.clone(),
+        size: file_size,
+        hash: content_hash.clone(),
+        variant: 0,
+        path: relative_path.clone(),
+    })
+    if run.verbose || run.terse {
+        let modified_indicator = file_modified_indicator(previous_entry, file_size, file_ctime, file_mtime, run.previous_backup_time, run.check_hash)
+        if run.verbose || modified_indicator != "u" {
+            std.sys.Stdio.write_out("$modified_indicator  ${join_path(run.source_dir, relative_path)}\n")?
+        }
+    }
+}
+
+// One chunked request carrying every missing blob, framed
+// "<hash> <size> <compressed-size>\n" + gzip bytes. Each blob is
+// deflated to a temp file first so its compressed size is known
+// for the frame, and re-hashed while deflating: a source that
+// changed since hashing fails here, before upload, and the
+// server hash-checks again before storing.
+priv fn remote_put_batch_v2(session: RemoteSession, missing: Vec<BlobCandidate>) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let .Some(connection) = http_connect(session.destination.host, session.destination.port) else {
+        std.sys.Stdio.eprintln("error: cannot reach ${session.destination.display}")
+        return false
+    }
+    defer http_close(move connection)
+    let request_text = "POST /v2/put-batch HTTP/1.1\r\nHost: ${session.destination.host}\r\nConnection: close\r\nTransfer-Encoding: chunked\r\nContent-Type: application/octet-stream\r\nAuthorization: token ${session.token}\r\n\r\n"
+    http_send_text(connection, request_text)?
+    let temp_directory = std.sys.temp_dir()
+    for candidate in missing {
+        let temp_path = "$temp_directory/ddb-blob-${candidate.hash}"
+        let written_hash = deflate_file_to_temp(candidate.file_path, candidate.size, temp_path)?
+        if written_hash != candidate.hash {
+            std.sys.Stdio.eprintln("error: ${candidate.file_path} changed while uploading; backup failed, rerun it")
+            if std.sys.Fs.exists(temp_path)? {
+                std.sys.Fs.remove(temp_path)?
+            }
+            return false
+        }
+        let compressed_size = std.sys.Fs.stat(temp_path)?.len
+        http_send_chunk(connection, std.bytes.of_str("${candidate.hash} ${candidate.size} $compressed_size\n"))?
+        stream_file_as_chunks(temp_path, compressed_size, connection)?
+        std.sys.Fs.remove(temp_path)?
+    }
+    http_finish_chunked_body(connection)?
+    let .Some(message) = http_read_message(mut connection, true)? else {
+        std.sys.Stdio.eprintln("error: no reply from batch upload")
+        return false
+    }
+    let reply_body = http_read_body_text(mut connection, message, true, 1048576)?
+    if message.status != 200 {
+        let detail = ""
+        if reply_body is .Some(body_text) {
+            detail = trimmed(body_text)
+        }
+        std.sys.Stdio.eprintln("error: batch upload refused (${message.status}): $detail")
+        return false
+    }
+    true
+}
+
+priv fn deflate_file_to_temp(file_path: str, size: u64, temp_path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let source_file = std.sys.Fs.open(file_path, .Read)?
+    defer std.sys.Fs.close_quiet(move source_file)
+    let temp_file = std.sys.Fs.open(temp_path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move temp_file)
+    let hasher = std.crypto.Sha256.new()
+    if size == 0 {
+        std.sys.Fs.write_all(temp_file, std.compress.gzip.compress([]))?
+    }
+    let offset: u64 = 0
+    while offset < size {
+        let length = chunk_length(size, offset, default_chunk_size)
+        let chunk = std.sys.Fs.read_exact_at(source_file, offset, length)?
+        hasher.update(chunk)
+        std.sys.Fs.write_all(temp_file, std.compress.gzip.compress(chunk))?
+        offset += length
+    }
+    digest_hex(hasher.finish())
+}
+
+priv fn stream_file_as_chunks(path: str, size: u64, connection: HttpConnection) needs { std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let offset: u64 = 0
+    while offset < size {
+        let length = chunk_length(size, offset, http_chunk_size)
+        http_send_chunk(connection, std.sys.Fs.read_exact_at(file, offset, length)?)?
+        offset += length
+    }
+}
+
+priv fn remote_restore_v2(options: Options, session: RemoteSession) -> u8 needs { std.sys.Fs, std.sys.FsSys, OwnershipSys, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let set_name = set_name_or_default(options)
+    let when = when_or_current(options)
+    if options.output_dir.is_empty() && !options.force {
+        std.sys.Stdio.eprintln("error: cowardly refusing to restore backup over source, use either --output or --force")
+        return 1
+    }
+    let .Some(index) = remote_fetch_index_v2(session, set_name, when)? else {
+        std.sys.Stdio.eprintln("error: no backup instance $set_name.$when on ${session.destination.display}")
+        return 1
+    }
+    remote_restore_index(options, session, index, "/v2/blob/")?
+}
+
+priv fn remote_instances_v2(session: RemoteSession) -> Option<Vec<InstanceRef>> needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let reply = remote_request(session, "GET", "/v2/instances", .None)?
+    let .Some(instances_reply) = reply else { return .None }
+    if instances_reply.status != 200 {
+        return .None
+    }
+    let instances: Vec<InstanceRef> = []
+    for line in instances_reply.body.lines() {
+        if line.is_empty() {
+            continue
+        }
+        let tab_at = line.find("\t") ?? line.len()
+        if tab_at >= line.len() {
+            continue
+        }
+        instances.push(InstanceRef { userid: "", set_name: line[0..tab_at].clone(), when: line[tab_at + 1..line.len()].clone() })
+    }
+    .Some(instances)
+}
+
+priv fn remote_list_v2(options: Options, session: RemoteSession) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let .Some(instances) = remote_instances_v2(session)? else {
+        std.sys.Stdio.eprintln("error: cannot list ${session.destination.display}")
+        return 1
+    }
+    if options.when.is_some() {
+        let matching = matching_instances(instances, options.set_name, options.when)
+        if matching.is_empty() {
+            std.sys.Stdio.eprintln("error: no backup instance matches on ${session.destination.display}")
+            return 1
+        }
+        for instance in matching {
+            if options.set_name.is_none() {
+                std.sys.Stdio.write_out("Backup Set: ${instance.set_name}\n")?
+            }
+            let .Some(index) = remote_fetch_index_v2(session, instance.set_name, instance.when)? else {
+                std.sys.Stdio.eprintln("error: cannot fetch index ${instance.set_name}.${instance.when}")
+                return 1
+            }
+            for entry in index.entries {
+                if entry.kind != "F" {
+                    continue
+                }
+                if path_is_ignored(entry.path, false, options.filter_rules) {
+                    continue
+                }
+                std.sys.Stdio.write_out("${list_file_line(entry)}\n")?
+            }
+        }
+        return 0
+    }
+    if options.set_name is .Some(wanted_set) {
+        if matching_instances(instances, options.set_name, .None).is_empty() {
+            std.sys.Stdio.eprintln("error: no backup set $wanted_set on ${session.destination.display}")
+            return 1
+        }
+    }
+    let current_set_header = ""
+    for instance in instances {
+        if !is_instance_stamp(instance.when) {
+            continue
+        }
+        if options.set_name is .Some(wanted_set) && instance.set_name != wanted_set {
+            continue
+        }
+        if options.set_name.is_none() && instance.set_name != current_set_header {
+            std.sys.Stdio.write_out("Backup Set: ${instance.set_name}\n")?
+            current_set_header = instance.set_name.clone()
+        }
+        let .Some(index) = remote_fetch_index_v2(session, instance.set_name, instance.when)? else {
+            std.sys.Stdio.eprintln("error: cannot fetch index ${instance.set_name}.${instance.when}")
+            return 1
+        }
+        let (file_count, byte_count, took_ms) = index_summary_counts(index)
+        std.sys.Stdio.write_out("${instance_stamp_to_iso(instance.when)} $file_count files ${megabytes_text(byte_count)} MB took ${seconds_text(took_ms)} seconds\n")?
+    }
+    0
+}
+
+priv fn remote_verify_v2(options: Options, session: RemoteSession) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let body = ""
+    if options.set_name is .Some(set_name) {
+        body.push("set $set_name\n")
+    }
+    if options.when is .Some(when) {
+        body.push("when $when\n")
+    }
+    if options.verbose {
+        body.push("verbose\n")
+    }
+    let reply = remote_request(session, "POST", "/v2/verify", .Some(body))?
+    let .Some(verify_reply) = reply else {
+        std.sys.Stdio.eprintln("error: cannot reach ${session.destination.display}")
+        return 1
+    }
+    std.sys.Stdio.write_out(verify_reply.body)?
+    if verify_reply.status != 200 {
+        return 1
+    }
+    0
+}
+
+priv fn remote_cat_v2(options: Options, session: RemoteSession) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let set_name = set_name_or_default(options)
+    let when = when_or_current(options)
+    let .Some(index) = remote_fetch_index_v2(session, set_name, when)? else {
+        std.sys.Stdio.eprintln("error: no backup instance $set_name.$when on ${session.destination.display}")
+        return 1
+    }
+    for path in options.paths {
+        let .Some(entry) = find_entry(index, path) else {
+            std.sys.Stdio.eprintln("error: $path is not in backup $set_name.$when")
+            return 1
+        }
+        if entry.kind != "F" {
+            std.sys.Stdio.eprintln("error: $path is not a file in backup $set_name.$when")
+            return 1
+        }
+        let temp_path = "${std.sys.temp_dir()}/ddb-cat-${entry.hash}"
+        let downloaded = remote_download_blob(session, "/v2/blob/${entry.hash}/${entry.size}", temp_path)?
+        let outcome = BlobOutcome.Missing
+        if downloaded {
+            outcome = inflate_blob_file_to_stdout(temp_path, entry.hash, entry.size)?
+        }
+        if std.sys.Fs.exists(temp_path)? {
+            std.sys.Fs.remove(temp_path)?
+        }
+        if outcome is .Missing {
+            std.sys.Stdio.eprintln("MISSING ${entry.hash} ${entry.variant} ${entry.size} ${entry.path}")
+            return 1
+        }
+        if outcome is .Corrupt {
+            std.sys.Stdio.eprintln("CORRUPT ${entry.hash} ${entry.variant} ${entry.size} ${entry.path}")
+            return 1
+        }
+    }
+    0
+}
+
+priv fn remote_clean_v2(options: Options, session: RemoteSession) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if options.yes && options.dry_run {
+        std.sys.Stdio.eprintln("error: --yes and --dry-run contradict each other")
+        return 2
+    }
+    let body = "dry-run\n"
+    if options.yes {
+        body = "yes\n"
+    }
+    let reply = remote_request(session, "POST", "/v2/clean", .Some(body))?
+    let .Some(clean_reply) = reply else {
+        std.sys.Stdio.eprintln("error: cannot reach ${session.destination.display}")
+        return 1
+    }
+    std.sys.Stdio.write_out(clean_reply.body)?
+    if clean_reply.status != 200 {
+        return 1
+    }
+    0
+}
+
+priv fn remote_rm_v2(options: Options, session: RemoteSession) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if options.yes && options.dry_run {
+        std.sys.Stdio.eprintln("error: --yes and --dry-run contradict each other")
+        return 2
+    }
+    if options.paths.is_empty() {
+        std.sys.Stdio.eprintln("error: rm needs at least one path pattern")
+        return 2
+    }
+    let body = "dry-run\n"
+    if options.yes {
+        body = "yes\n"
+    }
+    if options.set_name is .Some(set_name) {
+        body.push("set $set_name\n")
+    }
+    if options.when is .Some(when) {
+        body.push("when $when\n")
+    }
+    for pattern in options.paths {
+        body.push("$pattern\n")
+    }
+    let reply = remote_request(session, "POST", "/v2/rm", .Some(body))?
+    let .Some(rm_reply) = reply else {
+        std.sys.Stdio.eprintln("error: cannot reach ${session.destination.display}")
+        return 1
+    }
+    std.sys.Stdio.write_out(rm_reply.body)?
+    if rm_reply.status != 200 {
+        return 1
+    }
+    0
 }

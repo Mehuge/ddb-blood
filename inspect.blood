@@ -3,11 +3,23 @@ namespace ddb_blood
 // Read-only inspection commands: list, cat, and verify (including
 // whole-store fsck). Nothing here writes to the store.
 
-// One backup instance index file, backups/<set_name>.<when>, where
-// when is "current", "running", or a timestamp stamp.
+// One backup instance index file, backups/<set_name>.<when> for
+// local backups or backups/<userid>/<set_name>.<when> for
+// authenticated server backups (Node ddb's layout), where when is
+// "current", "running", or a timestamp stamp.
 pub struct InstanceRef {
+    pub userid: str = ""
     pub set_name: str
     pub when: str
+}
+
+// How an instance is named in output: userid/set when it came
+// from a server, plain set when local.
+pub fn instance_set_label(instance: InstanceRef) -> str {
+    if instance.userid.is_empty() {
+        return instance.set_name.clone()
+    }
+    "${instance.userid}/${instance.set_name}"
 }
 
 // Split an index file name at its last dot, as Node's path.extname
@@ -31,14 +43,43 @@ pub fn parse_index_file_name(file_name: str) -> Option<InstanceRef> {
     if when != "current" && when != "running" && !is_instance_stamp(when) {
         return .None
     }
-    .Some(InstanceRef { set_name: set_name, when: when })
+    .Some(InstanceRef { userid: "", set_name: set_name, when: when })
 }
 
 // Every instance index in the store, sorted by set then instance,
 // so output order does not depend on directory listing order.
 pub fn list_instances(destination: str) -> Vec<InstanceRef> needs { std.sys.Fs } fails { std.sys.IoError } {
     let instances: Vec<InstanceRef> = []
-    for backup_file in std.sys.Fs.list("$destination/backups")? {
+    list_instances_in(destination, "", mut instances)?
+    for backup_entry in std.sys.Fs.list("$destination/backups")? {
+        if backup_entry.kind != .Dir || backup_entry.name.starts_with(".") {
+            continue
+        }
+        if !is_safe_instance_name(backup_entry.name) {
+            continue
+        }
+        list_instances_in(destination, backup_entry.name, mut instances)?
+    }
+    instances.sort_by { left, right =>
+        if left.userid != right.userid {
+            std.text.cmp(left.userid, right.userid)
+        } else {
+            if left.set_name != right.set_name {
+                std.text.cmp(left.set_name, right.set_name)
+            } else {
+                std.text.cmp(left.when, right.when)
+            }
+        }
+    }
+    instances
+}
+
+priv fn list_instances_in(destination: str, userid: str, mut instances: Vec<InstanceRef>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let directory = "$destination/backups"
+    if !userid.is_empty() {
+        directory = "$destination/backups/$userid"
+    }
+    for backup_file in std.sys.Fs.list(directory)? {
         if backup_file.kind != .File {
             continue
         }
@@ -46,16 +87,8 @@ pub fn list_instances(destination: str) -> Vec<InstanceRef> needs { std.sys.Fs }
             continue
         }
         let .Some(instance) = parse_index_file_name(backup_file.name) else { continue }
-        instances.push(instance)
+        instances.push(InstanceRef { userid: userid.clone(), set_name: instance.set_name, when: instance.when })
     }
-    instances.sort_by { left, right =>
-        if left.set_name != right.set_name {
-            std.text.cmp(left.set_name, right.set_name)
-        } else {
-            std.text.cmp(left.when, right.when)
-        }
-    }
-    instances
 }
 
 // The instances a --set-name / --when pair selects, for list and
@@ -70,7 +103,7 @@ pub fn matching_instances(instances: Vec<InstanceRef>, set_name: Option<str>, wh
         if when is .Some(wanted_when) && instance.when != wanted_when {
             continue
         }
-        matching.push(InstanceRef { set_name: instance.set_name.clone(), when: instance.when.clone() })
+        matching.push(InstanceRef { userid: instance.userid.clone(), set_name: instance.set_name.clone(), when: instance.when.clone() })
     }
     matching
 }
@@ -174,9 +207,9 @@ priv fn list_instance_files(options: Options, instances: Vec<InstanceRef>) -> u8
     let show_set_headers = options.set_name.is_none()
     for instance in matching {
         if show_set_headers {
-            std.sys.Stdio.write_out("Backup Set: ${instance.set_name}\n")?
+            std.sys.Stdio.write_out("Backup Set: ${instance_set_label(instance)}\n")?
         }
-        let index = read_index(options.destination, instance.set_name, instance.when)?
+        let index = read_index_instance(options.destination, instance)?
         for entry in index.entries {
             if entry.kind != "F" {
                 continue
@@ -210,11 +243,11 @@ priv fn list_instance_summaries(options: Options, instances: Vec<InstanceRef>) -
         if options.set_name is .Some(wanted_set) && instance.set_name != wanted_set {
             continue
         }
-        if show_set_headers && instance.set_name != current_set_header {
-            std.sys.Stdio.write_out("Backup Set: ${instance.set_name}\n")?
-            current_set_header = instance.set_name.clone()
+        if show_set_headers && instance_set_label(instance) != current_set_header {
+            std.sys.Stdio.write_out("Backup Set: ${instance_set_label(instance)}\n")?
+            current_set_header = instance_set_label(instance)
         }
-        let index = read_index(options.destination, instance.set_name, instance.when)?
+        let index = read_index_instance(options.destination, instance)?
         let (file_count, byte_count, took_ms) = index_summary_counts(index)
         std.sys.Stdio.write_out("${instance_stamp_to_iso(instance.when)} $file_count files ${megabytes_text(byte_count)} MB took ${seconds_text(took_ms)} seconds\n")?
     }
@@ -322,7 +355,11 @@ pub fn verify_scope(set_name: Option<str>, when: Option<str>, instances: Vec<Ins
         if when is .Some(given_when) {
             wanted_when = given_when.clone()
         }
-        return .Instances([InstanceRef { set_name: wanted_set.clone(), when: wanted_when }])
+        let matching = matching_instances(instances, .Some(wanted_set.clone()), .Some(wanted_when.clone()))
+        if matching.is_empty() {
+            return .Instances([InstanceRef { userid: "", set_name: wanted_set.clone(), when: wanted_when }])
+        }
+        return .Instances(matching)
     }
     let matching = matching_instances(instances, .None, when)
     if matching.is_empty() {
@@ -332,6 +369,15 @@ pub fn verify_scope(set_name: Option<str>, when: Option<str>, instances: Vec<Ins
 }
 
 pub fn verify(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let report = ""
+    let exit_code = verify_report(options, mut report)?
+    std.sys.Stdio.write_out(report)?
+    exit_code
+}
+
+// Report as text for the v2 server to return to a remote client;
+// errors still go to stderr (the server's, remotely).
+pub fn verify_report(options: Options, mut report: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     if !options_have_safe_names(options) {
         std.sys.Stdio.eprintln("error: unsafe set name or instance stamp")
         return 2
@@ -339,27 +385,27 @@ pub fn verify(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys
     let .Some(store) = require_store(options.destination, false)? else { return 1 }
     let instances = list_instances(store.destination)?
     match verify_scope(options.set_name, options.when, instances) {
-        .WholeStore => fsck_store(store, options.verbose)?,
+        .WholeStore => fsck_store_report(store, options.verbose, mut report)?,
         .NoMatch => {
             std.sys.Stdio.eprintln("error: no backup instance matches in ${options.destination}")
             1
         },
-        .Instances(selected) => verify_instances(store, selected, options.verbose)?,
+        .Instances(selected) => verify_selected_instances(store, selected, options.verbose, mut report)?,
     }
 }
 
-priv fn verify_instances(store: Store, selected: Vec<InstanceRef>, verbose: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+pub fn verify_selected_instances(store: Store, selected: Vec<InstanceRef>, verbose: bool, mut report: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let any_bad = false
     for instance in selected {
         if selected.len() > 1 {
-            std.sys.Stdio.write_out("Backup Set: ${instance.set_name} (${instance.when})\n")?
+            report.push("Backup Set: ${instance_set_label(instance)} (${instance.when})\n")
         }
-        if !std.sys.Fs.exists(index_path(store.destination, instance.set_name, instance.when))? {
+        if !std.sys.Fs.exists(index_path_for(store.destination, instance))? {
             std.sys.Stdio.eprintln("error: no backup instance ${instance.set_name}.${instance.when} in ${store.destination}")
             any_bad = true
             continue
         }
-        let bad_count = verify_instance(store, instance, verbose)?
+        let bad_count = verify_instance(store, instance, verbose, mut report)?
         if bad_count > 0 {
             any_bad = true
         }
@@ -374,10 +420,10 @@ priv fn verify_instances(store: Store, selected: Vec<InstanceRef>, verbose: bool
 // output shape verify has always had: verbose SOURCE/OK lines on
 // stdout, MISSING/CORRUPT on stderr, one summary line. Returns how
 // many files were bad.
-priv fn verify_instance(store: Store, instance: InstanceRef, verbose: bool) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    let index = read_index(store.destination, instance.set_name, instance.when)?
+priv fn verify_instance(store: Store, instance: InstanceRef, verbose: bool, mut report: str) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let index = read_index_instance(store.destination, instance)?
     if verbose {
-        std.sys.Stdio.write_out("SOURCE ${index.source_root}\n")?
+        report.push("SOURCE ${index.source_root}\n")
     }
     let ok_count: u64 = 0
     let bad_count: u64 = 0
@@ -388,7 +434,7 @@ priv fn verify_instance(store: Store, instance: InstanceRef, verbose: bool) -> u
         let checked_blob = inflate_blob(store, entry.hash, entry.size, .None, "")?
         if checked_blob is .Good {
             if verbose {
-                std.sys.Stdio.write_out("OK ${entry.hash} ${entry.variant} ${entry.size} ${entry.path}\n")?
+                report.push("OK ${entry.hash} ${entry.variant} ${entry.size} ${entry.path}\n")
             }
             ok_count += 1
             continue
@@ -401,7 +447,7 @@ priv fn verify_instance(store: Store, instance: InstanceRef, verbose: bool) -> u
         std.sys.Stdio.eprintln("CORRUPT ${entry.hash} ${entry.variant} ${entry.size} ${entry.path}")
         bad_count += 1
     }
-    std.sys.Stdio.write_out("Verified $ok_count files, $bad_count bad.\n")?
+    report.push("Verified $ok_count files, $bad_count bad.\n")
     bad_count
 }
 
@@ -437,19 +483,19 @@ pub fn blob_key(hash: str, variant: u64, size: u64) -> str {
 // indexes are ignored as links to the newest instance; a running
 // index refuses the fsck, as Node does, rather than racing a
 // backup in progress.
-pub fn fsck_store(store: Store, verbose: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+pub fn fsck_store_report(store: Store, verbose: bool, mut report: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let instances = list_instances(store.destination)?
     let referenced: Map<str, ReferencedBlob> = Map.new()
     let referenced_keys: Vec<str> = []
     for instance in instances {
         if instance.when == "running" {
-            std.sys.Stdio.eprintln("error: a backup is running (${instance.set_name}.running exists); not fscking a store mid-backup")
+            std.sys.Stdio.eprintln("error: a backup is running (${instance_set_label(instance)}.running exists); not fscking a store mid-backup")
             return 1
         }
         if !is_instance_stamp(instance.when) {
             continue
         }
-        let index = read_index(store.destination, instance.set_name, instance.when)?
+        let index = read_index_instance(store.destination, instance)?
         for entry in index.entries {
             if entry.kind != "F" {
                 continue
@@ -469,7 +515,7 @@ pub fn fsck_store(store: Store, verbose: bool) -> u8 needs { std.sys.Fs, std.sys
     let seen_keys: Map<str, bool> = Map.new()
     for blob in scanned {
         if !blob.well_formed || referenced.lookup(blob.key).is_none() {
-            std.sys.Stdio.write_out("ORPHANED ${blob.key}\n")?
+            report.push("ORPHANED ${blob.key}\n")
             orphaned_count += 1
             continue
         }
@@ -477,7 +523,7 @@ pub fn fsck_store(store: Store, verbose: bool) -> u8 needs { std.sys.Fs, std.sys
         let outcome = inflate_blob(store, blob.hash, blob.size, .None, "")?
         if outcome is .Good {
             if verbose {
-                std.sys.Stdio.write_out("OK ${blob.key}\n")?
+                report.push("OK ${blob.key}\n")
             }
             verified_count += 1
             continue
@@ -492,7 +538,7 @@ pub fn fsck_store(store: Store, verbose: bool) -> u8 needs { std.sys.Fs, std.sys
             missing_count += 1
         }
     }
-    std.sys.Stdio.write_out("Total ${scanned.len()} Verified $verified_count Orphaned $orphaned_count Damaged $damaged_count Missing $missing_count\n")?
+    report.push("Total ${scanned.len()} Verified $verified_count Orphaned $orphaned_count Damaged $damaged_count Missing $missing_count\n")
     if damaged_count > 0 || missing_count > 0 {
         return 1
     }
@@ -567,9 +613,9 @@ test "index file name parsing" {
 
 test "verify scope from flags" {
     let instances: Vec<InstanceRef> = [
-        InstanceRef { set_name: "alpha", when: "current" },
-        InstanceRef { set_name: "alpha", when: "20261229T120000000Z" },
-        InstanceRef { set_name: "beta", when: "current" },
+        InstanceRef { userid: "", set_name: "alpha", when: "current" },
+        InstanceRef { userid: "", set_name: "alpha", when: "20261229T120000000Z" },
+        InstanceRef { userid: "", set_name: "beta", when: "current" },
     ]
     assert verify_scope(.None, .None, instances) is .WholeStore
     let named = verify_scope(.Some("alpha"), .None, instances)

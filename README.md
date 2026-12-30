@@ -1,19 +1,18 @@
-# ddb in Blood — phases 1–5
+# ddb in Blood — phases 1–6
 
 A rewrite (not a line-by-line port) of [Mehuge/ddb](https://github.com/mehuge/ddb)
 — the original ddb, written in Node.js ("Node ddb" below) — in the
 [Blood](https://github.com/anomalyco/blood) language, binary compatible
-with the **hash-v5** store format. So far it is the sync local core only:
-`backup`, `restore`, `verify`, `list`, `cat`, `clean`, `rm`, all
-streaming (phase 2), with incremental reuse of unchanged files
-(phase 3), restore fidelity — mode, mtime, skip-unchanged,
-`--force` (phase 4), ownership recorded and restored on
-Linux/macOS (extra phase), read-only inspection — list
+with the **hash-v5** store format. `backup`, `restore`, `verify`,
+`list`, `cat`, `clean`, `rm` and `server`, all streaming
+(phase 2), with incremental reuse of unchanged files (phase 3),
+restore fidelity — mode, mtime, skip-unchanged, `--force`
+(phase 4), ownership recorded and restored on Linux/macOS
+(extra phase), read-only inspection — list
 sets/instances/files, cat a file out of a backup, whole-store
-fsck — and the destructive half, `clean`/`rm`, previewing by
-default and deleting only under `--yes` (phase 5).
-No server, no
-auth, no remote.
+fsck — the destructive half, `clean`/`rm`, previewing by
+default and deleting only under `--yes` (phase 5), and
+server/remote over HTTP (phase 6, below).
 
 > Blood is early pre-alpha and its crypto/TLS are unaudited. This is a
 > learning project — do not point it at backups you cannot afford to lose
@@ -364,7 +363,8 @@ python3 tests-cross/run_cross_tests.py --blood ./ddb --node "node /path/to/ddb/d
 ## Known gaps vs Node ddb
 
 - Symlinks and special files are skipped (counted), as in Node ddb.
-- No server/auth/remote (phase 6), no hash-v3/v4 (never).
+- No TLS: remote is HTTP only, trusted networks (phase 6 below).
+  No hash-v3/v4 (never).
 - `current` is a copy of the newest index, not a hard link.
 - Sizes are written in full; Node ddb's `size|0` truncates above 2 GiB in the
   index (a Node ddb bug this rewrite does not reproduce).
@@ -485,14 +485,104 @@ clears setuid/setgid bits. An ownership-only change shows `u` on
 the next backup and is re-hashed: chown bumps ctime, and ctime is
 part of the reuse comparison, exactly as in Node ddb.
 
-### Phase 6 — server / remote
+### Phase 6 — server / remote (done 2026-12-30)
 
-Last, and biggest. `pkg/http` exists, but Blood's TLS is unaudited, and
-there is a real decision to make first: speak Node ddb's existing
-protocol so a Blood client works against a Node ddb server (and vice versa),
-or design a clean protocol — which could fix the per-file round-trip
-cost noted in Node ddb's TODO with batch has/put endpoints — and break
-compatibility deliberately. Not decided until the local core is done.
+The halfway house, as designed in chat: **the Blood server speaks
+only v2** (`/v2/...` endpoints), **a Node ddb server is v1**
+(implied, unversioned), and **the Blood client speaks both** —
+it tries a v2 login first, falls back to v1 loudly (a warning on
+stderr every run), and `--require-v2` refuses the fallback. A
+Node ddb client cannot use a Blood server; that is the accepted
+cost. Migration order is therefore: Blood clients first (they
+work against the existing Node server over v1), then swap the
+server to Blood whenever ready.
+
+```sh
+# server: DEST must contain auth.json (below)
+ddb server /srv/backups --port 4444 --bind 0.0.0.0
+# client: DEST is the server URL
+ddb backup  http://backuphost:4444/ --source ~/Documents --access-key KEY
+ddb restore http://backuphost:4444/ --output /tmp/out --access-key KEY
+ddb list    http://backuphost:4444/ --access-key KEY
+ddb verify  http://backuphost:4444/ --access-key KEY
+ddb cat     http://backuphost:4444/ notes.txt --access-key KEY
+ddb clean   http://backuphost:4444/ --access-key KEY          # preview
+ddb clean   http://backuphost:4444/ --yes --access-key KEY    # delete
+ddb rm      http://backuphost:4444/ 'sub/*' --access-key KEY  # preview
+```
+
+**HTTP only, no TLS yet: trusted networks only.** Access keys and
+session tokens cross the wire in clear. An `https://` destination
+is refused rather than silently downgraded.
+
+Auth reuses Node ddb's `auth.json` shape, so an existing Node
+server's file carries over, but fails closed where Node fails
+open (a missing or malformed `auth.json` there leaves the server
+wide open with no warning — verified in its `lib/auth-db.js`).
+Here the file must exist in the store root, parse, and hold at
+least one key, or the server refuses to start:
+
+```json
+{"keys": {"<access-key>": {"userid": "alice",
+                           "allow": ["127.0.0.1", "192.168.0.0/16"]}}}
+```
+
+`allow` is optional; when present it must be non-empty and the
+peer address must match an entry (exact IPv4, IPv4 CIDR, `::1`,
+or `*`). On Windows the peer address is not available through
+std, so an allow list there only matches `*` — failing closed.
+Indexes live under `backups/<userid>/`, as Node lays them out;
+blobs are shared. Local commands read those userid
+subdirectories too, so a server-written (or migrated Node) store
+verifies, lists, cleans and rms locally. Every v2 endpoint
+requires a login token (15 minutes idle expiry, as Node)
+except `GET /v2/probe`, which answers 401 with the protocol
+version and nothing else. There is no `/dump` (Node's is
+unauthenticated and logs tokens).
+
+What v2 fixes over v1:
+
+- **Batch has/put.** A backup is three requests however many
+  files: one batch has (every candidate hash), one batch put
+  (every missing blob, framed gzip in a single chunked body),
+  one index upload. Node is 2–3 round trips per file.
+- **Hash-checked uploads.** Each blob lands in a temp file, is
+  inflated and hash-checked, and only then renamed into place;
+  an aborted or corrupt upload cannot poison a hash. Node
+  stores whatever arrives at the final blob path unchecked.
+  The index is stored only after the server checks every blob
+  it references is present and good, and batch has reports a
+  corrupt blob as missing so the client re-uploads and heals it.
+- **Remote cat/rm/clean with local semantics.** Preview by
+  default, `--yes` to delete, refuse while a backup is running.
+  Node has no remote cat/rm at all (its client crashes after
+  login) and its remote clean deletes immediately, whole store,
+  no preview.
+- **Fail-closed auth**, above.
+
+Against a Node (v1) server the client inherits Node's limits
+and says so in the fallback warning: backup/restore/list/verify
+work, cat and rm are refused cleanly instead of crashing, clean
+preview is refused (only `--yes` triggers Node's immediate
+whole-store delete), and uploads are not hash-checked by that
+server (the client re-hashes while uploading and fails the
+backup if the source changed mid-upload; a rerun with
+`--check-hash` repairs the blob).
+
+The server is single-threaded, one request per connection:
+batch-shaped requests make that a non-issue for backups, and
+concurrent clients queue on the listen backlog. Hash, set and
+stamp names are validated strictly before they touch a path,
+control bodies are size-capped, and blobs stream both ways —
+the HTTP layer is hand-rolled over raw sockets (`http.blood`)
+because Blood's http package cannot stream an upload, and no
+blob is ever held whole in RAM.
+
+Cross-suite after the change: 65 passed, 12 expected failures
+(known Node ddb divergences), 0 failed, including Blood client
+against a real Node server (v1) and against a Blood server
+(v2, every command, auth refusal, aborted upload, Node client
+failing cleanly). Unit tests 48/48.
 
 ### Never
 
@@ -510,6 +600,9 @@ field (kept only for backward compatibility, always `0`).
 - `index.blood` — V2 index entry format/parse
 - `filter.blood` — include/exclude glob rules
 - `ownership.blood` — uid/gid recording (std `lstat`) and restore (`chown` FFI)
+- `http.blood` — minimal streaming HTTP/1.1 over raw sockets, client and server
+- `remote.blood` — remote client: v1 (Node protocol) and v2, negotiation
+- `server.blood` — the v2 server: auth, batch has/put, index receive, reports
 - `util.blood` — hex, octal, ISO timestamps, path helpers
 
 SHA-256 is `std.crypto.sha256`; gzip is `std.compress.gzip`. Both are in

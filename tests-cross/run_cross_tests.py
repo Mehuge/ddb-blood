@@ -1666,6 +1666,140 @@ def case_remote_v1_blood_client_node_server(context, impls):
           % (local.stdout, local.stderr))
 
 
+def case_remote_v2_blood_client_blood_server(context, impls):
+    """Blood client against a Blood server (v2): every command,
+    batch backup with reuse, cat/rm/clean preview then --yes,
+    auth refused with no/wrong key, --require-v2 satisfied, an
+    aborted upload leaves no poisoned blob, a Node client fails
+    cleanly (unsupported by design), and the store verifies
+    locally afterwards. The server also refuses to start at all
+    without auth.json (fail-closed, where Node fails open)."""
+    blood = impls["blood"]
+    node = impls["node"]
+    root = context.fresh_dir("remote-v2")
+    source = make_basic_source(root / "source")
+    destination = root / "destination"
+    # No auth.json: server must refuse, not serve wide open.
+    unauthenticated = root / "unauthenticated"
+    refused_start = blood.run(["server", unauthenticated,
+                               "--port", str(free_port()),
+                               "--bind", "127.0.0.1"], timeout=30)
+    check(refused_start.returncode != 0
+          and "auth.json" in refused_start.stderr,
+          "v2 server without auth.json should refuse to start:\n%s\n%s"
+          % (refused_start.stdout, refused_start.stderr))
+    server = RunningServer(blood, destination)
+    try:
+        key = ["--access-key", server.access_key]
+        first = blood.run(["backup", server.url, "--source", source,
+                           "--set-name", "test", "--require-v2"] + key)
+        check(first.returncode == 0 and "v2" in first.stderr,
+              "v2 backup failed:\n%s\n%s" % (first.stdout, first.stderr))
+        second = blood.run(["backup", server.url, "--source", source,
+                            "--set-name", "test"] + key)
+        check(second.returncode == 0 and "stored 0 new blobs" in second.stdout,
+              "second v2 backup did not reuse:\n%s\n%s"
+              % (second.stdout, second.stderr))
+        listed = blood.run(["list", server.url] + key)
+        check(listed.returncode == 0 and "Backup Set: test" in listed.stdout,
+              "v2 list failed:\n%s\n%s" % (listed.stdout, listed.stderr))
+        listed_files = blood.run(["list", server.url, "--set-name", "test",
+                                  "--when", "current"] + key)
+        check(listed_files.returncode == 0
+              and "notes.txt" in listed_files.stdout,
+              "v2 list --when failed:\n%s\n%s"
+              % (listed_files.stdout, listed_files.stderr))
+        verified = blood.run(["verify", server.url] + key)
+        check(verified.returncode == 0 and "Damaged 0" in verified.stdout,
+              "v2 fsck failed:\n%s\n%s" % (verified.stdout, verified.stderr))
+        verified_set = blood.run(["verify", server.url, "--set-name",
+                                  "test"] + key)
+        check(verified_set.returncode == 0 and "0 bad" in verified_set.stdout,
+              "v2 verify set failed:\n%s\n%s"
+              % (verified_set.stdout, verified_set.stderr))
+        catted = blood.run(["cat", server.url, "--set-name", "test",
+                            "notes.txt"] + key)
+        check(catted.returncode == 0 and catted.stdout == "hello backup\n",
+              "v2 cat failed:\n%s\n%s" % (catted.stdout, catted.stderr))
+        output = root / "restored"
+        restored = blood.run(["restore", server.url, "--set-name", "test",
+                              "--output", output] + key)
+        check(restored.returncode == 0,
+              "v2 restore failed:\n%s\n%s" % (restored.stdout, restored.stderr))
+        check_trees_match(source, output, "v2 restore")
+        # rm previews, then deletes under --yes; clean likewise.
+        rm_preview = blood.run(["rm", server.url, "--set-name", "test",
+                                "sub/*"] + key)
+        check(rm_preview.returncode == 0
+              and "WOULD REMOVE" in rm_preview.stdout,
+              "v2 rm preview failed:\n%s\n%s"
+              % (rm_preview.stdout, rm_preview.stderr))
+        rm_yes = blood.run(["rm", server.url, "--set-name", "test",
+                            "sub/*", "--yes"] + key)
+        check(rm_yes.returncode == 0 and "Removed" in rm_yes.stdout,
+              "v2 rm --yes failed:\n%s\n%s" % (rm_yes.stdout, rm_yes.stderr))
+        clean_preview = blood.run(["clean", server.url] + key)
+        check(clean_preview.returncode == 0
+              and "WOULD REMOVE" in clean_preview.stdout,
+              "v2 clean preview failed:\n%s\n%s"
+              % (clean_preview.stdout, clean_preview.stderr))
+        clean_yes = blood.run(["clean", server.url, "--yes"] + key)
+        check(clean_yes.returncode == 0 and "Cleaned" in clean_yes.stdout,
+              "v2 clean --yes failed:\n%s\n%s"
+              % (clean_yes.stdout, clean_yes.stderr))
+        verified_after = blood.run(["verify", server.url] + key)
+        check(verified_after.returncode == 0
+              and "Orphaned 0" in verified_after.stdout,
+              "v2 fsck after rm/clean failed:\n%s\n%s"
+              % (verified_after.stdout, verified_after.stderr))
+        # Auth: no key and wrong key both refused.
+        no_key = blood.run(["list", server.url])
+        check(no_key.returncode != 0, "v2 list without a key should fail")
+        wrong = blood.run(["list", server.url, "--access-key", "wrong-key"])
+        check(wrong.returncode != 0, "v2 list with wrong key should fail")
+        # Aborted upload: a partial batch frame must not leave a
+        # blob (or temp file) under the claimed hash.
+        import urllib.request
+        login = urllib.request.Request(server.url + "v2/login",
+                                       data=server.access_key.encode())
+        token = urllib.request.urlopen(login, timeout=10).read().decode().strip()
+        claimed_hash = "a" * 64
+        body = ("%s 9 100\nshort" % claimed_hash).encode()
+        with socket.create_connection(("127.0.0.1", server.port),
+                                      timeout=10) as aborted:
+            aborted.sendall(
+                ("POST /v2/put-batch HTTP/1.1\r\nHost: x\r\n"
+                 "Authorization: token %s\r\n"
+                 "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                 "%x\r\n" % (token, len(body))).encode() + body + b"\r\n")
+        time.sleep(0.5)
+        leftovers = [path for path in blob_files(destination)
+                     if claimed_hash[4:] in path.name
+                     or "partial" in path.name]
+        check(not leftovers,
+              "aborted upload left files behind: %s" % leftovers)
+        still_good = blood.run(["verify", server.url] + key)
+        check(still_good.returncode == 0,
+              "server did not survive aborted upload:\n%s\n%s"
+              % (still_good.stdout, still_good.stderr))
+        # Node client against a Blood server: unsupported by
+        # design; it must fail, not half-work.
+        node_attempt = node.run(["list", server.url,
+                                 "--access-key", server.access_key],
+                                timeout=60)
+        check(node_attempt.returncode != 0,
+              "Node client against v2 server should fail:\n%s\n%s"
+              % (node_attempt.stdout, node_attempt.stderr))
+    finally:
+        server.stop()
+    check((destination / "backups" / "alice" / "test.current").is_file(),
+          "v2 server did not write alice/test.current")
+    local = blood.run(["verify", destination])
+    check(local.returncode == 0 and "Damaged 0" in local.stdout,
+          "local verify of v2-written store failed:\n%s\n%s"
+          % (local.stdout, local.stderr))
+
+
 # --------------------------------------------------------------------------
 # Case registry and runner
 # --------------------------------------------------------------------------
@@ -1733,6 +1867,8 @@ CASES = [
     ("merge destinations by copying", "pair", case_merge_destinations),
     ("remote v1 blood client node server", "remote",
      case_remote_v1_blood_client_node_server),
+    ("remote v2 blood client blood server", "remote",
+     case_remote_v2_blood_client_blood_server),
 ]
 
 # Cases where an implementation is known to diverge from the manual /

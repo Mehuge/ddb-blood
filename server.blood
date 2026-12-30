@@ -1,0 +1,708 @@
+namespace ddb_blood
+
+// The v2 server: `ddb server DEST --port 4444 --bind 0.0.0.0`.
+//
+// Speaks only v2 (/v2/... endpoints). A Node ddb client cannot
+// use it -- the accepted cost of the halfway house (see
+// remote.blood); migration is Blood clients first, then swap the
+// server. A Blood client against a Node server still works over
+// v1.
+//
+// Auth is fail-closed, where Node's is fail-open (a missing or
+// malformed auth.json there leaves the server wide open with no
+// warning, verified in lib/auth-db.js: load() swallows the error
+// and enabled() then reports no auth). Here auth.json must exist
+// in the store root, parse, and hold at least one key, or the
+// server refuses to start. Format is Node's shape, so an existing
+// Node server's auth.json carries over:
+//
+//   {"keys": {"<access-key>": {"userid": "alice",
+//                              "allow": ["127.0.0.1", "192.168.0.0/16"]}}}
+//
+// allow is optional; when present it must be non-empty and the
+// peer address must match an entry (exact IPv4, IPv4 CIDR, "::1",
+// or "*" for any). Every endpoint except the version probe
+// requires a login token. There is no /dump.
+//
+// HTTP only, no TLS yet: trusted networks only. Access keys and
+// tokens cross the wire in clear.
+//
+// One connection at a time, one request per connection. Backups
+// are batch-shaped (has/put/index in three requests), so a
+// single-threaded server is not the bottleneck it would be under
+// Node's per-file protocol; concurrent clients queue on the
+// listen backlog. A backup in progress is a running index on
+// disk, and clean/rm/fsck refuse while one exists, as locally.
+
+@derive(std.Json)
+pub struct AuthAccount {
+    pub userid: str
+    pub allow: Option<Vec<str>>
+}
+
+@derive(std.Json)
+pub struct AuthFile {
+    pub keys: Map<str, AuthAccount>
+}
+
+pub struct LoginSession {
+    pub userid: str
+    pub last_used_ms: u64
+}
+
+pub struct ServerState {
+    pub store: Store
+    pub auth: AuthFile
+    pub sessions: Map<str, LoginSession>
+    pub verbose: bool
+}
+
+// Sessions expire after 15 minutes idle, as Node's do.
+pub const session_idle_limit_ms: u64 = 900000
+// Control bodies (login key, has list, rm patterns) are capped;
+// index uploads get a larger cap, blobs stream uncapped.
+pub const largest_control_body: u64 = 16777216
+pub const largest_index_body: u64 = 268435456
+
+pub fn serve(options: Options) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let .Some(store) = require_store(options.destination, true)? else { return 1 }
+    let .Some(auth) = load_auth_file(store.destination)? else { return 1 }
+    let bind_ip = try std.sys.IpAddr.parse(options.bind_address)
+    let .Ok(ip) = bind_ip else {
+        std.sys.Stdio.eprintln("error: --bind ${options.bind_address} is not an IP address")
+        return 2
+    }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.from_ip(ip, options.port.to_u16()), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.eprintln("ddb v2 server serving ${store.destination} on ${options.bind_address}:${options.port} (HTTP only, trusted networks)")
+    let state = ServerState { store: store, auth: auth, sessions: Map.new(), verbose: options.verbose }
+    while true {
+        let accepted = try std.sys.Net.accept(listener)
+        let .Ok(socket) = accepted else { continue }
+        let connection = HttpConnection { socket: socket, buffered: [], peer_closed: false }
+        // One bad request must not kill the server: handle, report,
+        // close, accept the next.
+        let handled: Option<()> = try handle_server_request(mut state, mut connection)
+        if handled.is_none() {
+            std.sys.Stdio.eprintln("error: request failed")
+        }
+        http_close(move connection)
+    }
+    0
+}
+
+// auth.json, strictly: missing, unparseable, empty, a userid that
+// is not a safe directory name, or an empty allow list all refuse
+// startup. Failing closed is the point.
+pub fn load_auth_file(destination: str) -> Option<AuthFile> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let auth_path = "$destination/auth.json"
+    if !std.sys.Fs.exists(auth_path)? {
+        std.sys.Stdio.eprintln("error: $auth_path does not exist; refusing to serve without authentication (create it with {\"keys\":{\"<access-key>\":{\"userid\":\"<name>\"}}})")
+        return .None
+    }
+    let auth_text = std.sys.Fs.read_text(auth_path)?
+    let decoded = try std.json.decode<AuthFile>(auth_text)
+    let .Ok(auth) = decoded else {
+        std.sys.Stdio.eprintln("error: $auth_path does not parse as {\"keys\":{\"<access-key>\":{\"userid\":\"<name>\",\"allow\":[...]}}}; refusing to serve")
+        return .None
+    }
+    if auth.keys.is_empty() {
+        std.sys.Stdio.eprintln("error: $auth_path has no keys; refusing to serve")
+        return .None
+    }
+    for access_key in auth.keys.keys() {
+        let .Some(account) = auth.keys.lookup(access_key) else { continue }
+        if !is_safe_instance_name(account.userid) {
+            std.sys.Stdio.eprintln("error: $auth_path has an unsafe userid; refusing to serve")
+            return .None
+        }
+        if account.allow is .Some(allow) && allow.is_empty() {
+            std.sys.Stdio.eprintln("error: $auth_path has an empty allow list for ${account.userid}; refusing to serve (remove allow, or list addresses)")
+            return .None
+        }
+    }
+    .Some(auth)
+}
+
+// Peer IPv4 address as text, "::1" for IPv6 loopback, "" when
+// unknown (Windows, where std has no peer-address call and the
+// FFI shape differs; an allow list there then only matches "*",
+// failing closed). getpeername through std's Libc binding.
+pub fn peer_address(socket: std.os.Fd) -> str needs { std.os.Libc } {
+    if std.os.target() is .Windows {
+        return ""
+    }
+    if std.os.target() is .Wasm {
+        return ""
+    }
+    let address = std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0; 120] }
+    let length = std.os.SockLen { len: 128 }
+    let result = try std.os.Libc.getpeername(socket.borrow().raw_fd(), mut address, mut length)
+    if result is .Err(_) {
+        return ""
+    }
+    // Family: Linux stores it little-endian in the len byte (2 or
+    // 10), Darwin as len + family byte (AF_INET 2, AF_INET6 30).
+    let family = address.len.to_u64()
+    if address.family != 0 {
+        family = address.family.to_u64()
+    }
+    if family == 10 || family == 30 {
+        // sockaddr_in6 address bytes sit in the zero field.
+        let loopback = address.zero[15] == 1
+        for byte_index in 0..15 {
+            if address.zero[byte_index] != 0 {
+                loopback = false
+            }
+        }
+        if loopback {
+            return "::1"
+        }
+        return "ipv6"
+    }
+    let raw = address.addr
+    "${raw & 255}.${(raw >> 8) & 255}.${(raw >> 16) & 255}.${(raw >> 24) & 255}"
+}
+
+pub fn ipv4_value(address: str) -> Option<u64> {
+    let parts = address.split(".")
+    if parts.len() != 4 {
+        return .None
+    }
+    let value: u64 = 0
+    for part in parts {
+        let .Some(octet) = parse_count(part) else { return .None }
+        if octet > 255 {
+            return .None
+        }
+        value = value * 256 + octet
+    }
+    .Some(value)
+}
+
+pub fn allow_entry_matches(entry: str, peer: str) -> bool {
+    if entry == "*" {
+        return true
+    }
+    if entry == peer {
+        return true
+    }
+    let slash_at = entry.find("/") ?? entry.len()
+    if slash_at >= entry.len() {
+        return false
+    }
+    let .Some(network) = ipv4_value(entry[0..slash_at]) else { return false }
+    let .Some(bits) = parse_count(entry[slash_at + 1..entry.len()]) else { return false }
+    let .Some(peer_value) = ipv4_value(peer) else { return false }
+    if bits > 32 {
+        return false
+    }
+    if bits == 0 {
+        return true
+    }
+    let shift = 32 - bits
+    network >> shift == peer_value >> shift
+}
+
+pub fn account_allows_peer(account: AuthAccount, peer: str) -> bool {
+    let .Some(allow) = account.allow else { return true }
+    for entry in allow {
+        if allow_entry_matches(entry, peer) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn server_reply(connection: HttpConnection, status: u64, body: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let reason = "OK"
+    if status == 400 {
+        reason = "Bad Request"
+    }
+    if status == 401 {
+        reason = "Unauthorized"
+    }
+    if status == 403 {
+        reason = "Forbidden"
+    }
+    if status == 404 {
+        reason = "Not Found"
+    }
+    if status == 409 {
+        reason = "Conflict"
+    }
+    if status == 500 {
+        reason = "Internal Server Error"
+    }
+    http_send_text(connection, "HTTP/1.1 $status $reason\r\nContent-Type: text/plain\r\nContent-Length: ${body.len()}\r\nConnection: close\r\nX-Ddb-Protocol: 2\r\n\r\n")?
+    http_send_text(connection, body)?
+}
+
+priv fn handle_server_request(mut state: ServerState, mut connection: HttpConnection) needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    let .Some(request) = http_read_message(mut connection, false)? else {
+        return
+    }
+    if state.verbose {
+        std.sys.Stdio.eprintln("${request.method} ${request.path}")
+    }
+    let peer = peer_address(connection.socket)
+    if request.path == "/v2/probe" {
+        // The one unauthenticated answer: protocol version only.
+        server_reply(connection, 401, "ddb protocol 2; authentication required\n")?
+        return
+    }
+    if request.path == "/v2/login" && request.method == "POST" {
+        let .Some(access_key) = http_read_body_text(mut connection, request, false, largest_control_body)? else {
+            server_reply(connection, 400, "bad login body\n")?
+            return
+        }
+        let .Some(account) = state.auth.keys.lookup(trimmed(access_key)) else {
+            server_reply(connection, 403, "access denied\n")?
+            return
+        }
+        if !account_allows_peer(account, peer) {
+            server_reply(connection, 403, "access denied\n")?
+            return
+        }
+        let token_bytes = std.sys.Random.bytes(32)?
+        let token = digest_hex(token_bytes)
+        state.sessions.insert(token.clone(), LoginSession { userid: account.userid.clone(), last_used_ms: monotonic_ms() })
+        server_reply(connection, 200, "$token\n")?
+        return
+    }
+    let .Some(userid) = authenticated_userid(mut state, request) else {
+        server_reply(connection, 403, "access denied\n")?
+        return
+    }
+    route_v2_request(mut state, mut connection, request, userid)?
+}
+
+pub fn monotonic_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000
+}
+
+priv fn authenticated_userid(mut state: ServerState, request: HttpMessage) -> Option<str> needs { std.sys.Clock } {
+    let authorization = http_header(request, "authorization")
+    if !authorization.starts_with("token ") {
+        return .None
+    }
+    let token = authorization[6..authorization.len()].clone()
+    let .Some(session) = state.sessions.lookup(token) else { return .None }
+    let now = monotonic_ms()
+    if now - session.last_used_ms > session_idle_limit_ms {
+        state.sessions.remove(token)
+        return .None
+    }
+    session.last_used_ms = now
+    let userid = session.userid.clone()
+    state.sessions.insert(token, session)
+    .Some(userid)
+}
+
+// Split "/v2/<verb>/<a>/<b>" into segments, percent-decoded.
+pub fn path_segments(path: str) -> Vec<str> {
+    let without_query = path.clone()
+    let query_at = path.find("?") ?? path.len()
+    if query_at < path.len() {
+        without_query = path[0..query_at].clone()
+    }
+    let segments: Vec<str> = []
+    for segment in without_query.split("/") {
+        if segment.is_empty() {
+            continue
+        }
+        segments.push(percent_decoded(segment))
+    }
+    segments
+}
+
+pub fn percent_decoded(text: str) -> str {
+    let decoded = ""
+    let index: u64 = 0
+    while index < text.len() {
+        if text.byte(index) == 37 && index + 2 < text.len() {
+            let .Some(byte_value) = parse_hex_count(text[index + 1..index + 3]) else {
+                decoded.push_byte(text.byte(index) & 127)
+                index += 1
+                continue
+            }
+            decoded.push_byte(byte_value.to_u8() & 127)
+            index += 3
+            continue
+        }
+        decoded.push_byte(text.byte(index) & 127)
+        index += 1
+    }
+    decoded
+}
+
+priv fn route_v2_request(mut state: ServerState, mut connection: HttpConnection, request: HttpMessage, userid: str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let segments = path_segments(request.path)
+    if segments.len() < 2 || segments[0] != "v2" {
+        server_reply(connection, 404, "not a v2 endpoint\n")?
+        return
+    }
+    let verb = segments[1].clone()
+    if verb == "logout" {
+        let authorization = http_header(request, "authorization")
+        if authorization.starts_with("token ") {
+            state.sessions.remove(authorization[6..authorization.len()].clone())
+        }
+        server_reply(connection, 200, "logged out\n")?
+        return
+    }
+    if verb == "instances" && request.method == "GET" {
+        let listing = ""
+        for instance in list_instances(state.store.destination)? {
+            if instance.userid != userid {
+                continue
+            }
+            listing.push("${instance.set_name}\t${instance.when}\n")
+        }
+        server_reply(connection, 200, listing)?
+        return
+    }
+    if verb == "index" && segments.len() == 4 && request.method == "GET" {
+        let instance = InstanceRef { userid: userid.clone(), set_name: segments[2].clone(), when: segments[3].clone() }
+        if !is_safe_instance_name(instance.set_name) || !is_safe_instance_name(instance.when) {
+            server_reply(connection, 400, "unsafe set name or instance\n")?
+            return
+        }
+        let path = index_path_for(state.store.destination, instance)
+        if !std.sys.Fs.exists(path)? {
+            server_reply(connection, 404, "no such instance\n")?
+            return
+        }
+        server_reply(connection, 200, std.sys.Fs.read_text(path)?)?
+        return
+    }
+    if verb == "blob" && segments.len() == 4 && request.method == "GET" {
+        let hash = segments[2].clone()
+        let .Some(size) = parse_count(segments[3]) else {
+            server_reply(connection, 400, "bad blob size\n")?
+            return
+        }
+        if !is_sha256_hex(hash) {
+            server_reply(connection, 400, "bad blob hash\n")?
+            return
+        }
+        let path = blob_path(state.store.destination, hash, size)
+        if !std.sys.Fs.exists(path)? {
+            server_reply(connection, 404, "no such blob\n")?
+            return
+        }
+        let blob_size = std.sys.Fs.stat(path)?.len
+        http_send_text(connection, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: $blob_size\r\nConnection: close\r\nX-Ddb-Protocol: 2\r\n\r\n")?
+        stream_file_to_connection(path, blob_size, connection)?
+        return
+    }
+    if verb == "has" && request.method == "POST" {
+        let .Some(body) = http_read_body_text(mut connection, request, false, largest_control_body)? else {
+            server_reply(connection, 400, "bad has body\n")?
+            return
+        }
+        let missing = ""
+        for line in body.lines() {
+            if line.is_empty() {
+                continue
+            }
+            let (hash, size_text) = split_first(line)
+            let .Some(size) = parse_count(size_text) else {
+                server_reply(connection, 400, "bad has line\n")?
+                return
+            }
+            if !is_sha256_hex(hash) {
+                server_reply(connection, 400, "bad hash in has list\n")?
+                return
+            }
+            // Present means present and good: a corrupt blob is
+            // reported missing so the client re-uploads and heals
+            // it, where Node's has trusts existence alone.
+            let outcome = inflate_blob(state.store, hash, size, .None, "")?
+            if outcome is .Good {
+                continue
+            }
+            missing.push("$hash $size\n")
+        }
+        server_reply(connection, 200, missing)?
+        return
+    }
+    if verb == "put-batch" && request.method == "POST" {
+        server_put_batch(mut state, mut connection, request)?
+        return
+    }
+    if verb == "backup" && segments.len() == 4 && request.method == "POST" {
+        server_receive_index(mut state, mut connection, request, userid, segments[2].clone(), segments[3].clone())?
+        return
+    }
+    if verb == "clean" && request.method == "POST" {
+        let .Some(body) = http_read_body_text(mut connection, request, false, largest_control_body)? else {
+            server_reply(connection, 400, "bad clean body\n")?
+            return
+        }
+        let options = server_command_options(state.store.destination, trimmed(body) == "yes")
+        let report = ""
+        let exit_code = clean_store_report(options, mut report)?
+        server_reply(connection, if exit_code == 0 { 200 } else { 409 }, report)?
+        return
+    }
+    if verb == "rm" && request.method == "POST" {
+        server_rm(mut state, mut connection, request, userid)?
+        return
+    }
+    if verb == "verify" && request.method == "POST" {
+        server_verify(mut state, mut connection, request, userid)?
+        return
+    }
+    server_reply(connection, 404, "not a v2 endpoint\n")?
+}
+
+priv fn server_command_options(destination: str, yes: bool) -> Options {
+    Options {
+        command: "",
+        source_dir: "",
+        destination: destination.clone(),
+        output_dir: "",
+        set_name: .None,
+        when: .None,
+        paths: [],
+        filter_rules: [],
+        deep_scan: false,
+        verbose: false,
+        terse: false,
+        check_hash: false,
+        force: false,
+        yes: yes,
+        dry_run: !yes,
+        access_key: "",
+        require_v2: false,
+        port: 4444,
+        bind_address: "0.0.0.0",
+    }
+}
+
+priv fn stream_file_to_connection(path: str, size: u64, connection: HttpConnection) needs { std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let offset: u64 = 0
+    while offset < size {
+        let length = chunk_length(size, offset, http_chunk_size)
+        let chunk = std.sys.Fs.read_exact_at(file, offset, length)?
+        http_send(connection, chunk)?
+        offset += length
+    }
+}
+
+// Batch upload: frames of "<hash> <size> <compressed-size>\n"
+// followed by exactly compressed-size gzip bytes, inside one
+// chunked request body. Each blob lands in a temp file, is
+// inflated and hash-checked, and only then renamed into place:
+// an aborted or corrupt upload cannot poison a hash, the Node
+// server flaw this protocol exists to fix. Blobs stored before a
+// later frame fails stay as orphans for clean; no index refers
+// to them yet, because the index uploads after the batch.
+priv fn server_put_batch(mut state: ServerState, mut connection: HttpConnection, request: HttpMessage) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let stream = http_body_stream(request)
+    let stored_count: u64 = 0
+    let unique_suffix = "${instance_stamp(std.sys.Clock.wall())}-${std.sys.Clock.now()}"
+    while true {
+        let .Some(header_line) = http_body_read_line(mut connection, mut stream)? else { break }
+        if header_line.is_empty() {
+            continue
+        }
+        let (hash, rest) = split_first(header_line)
+        let (size_text, compressed_text) = split_first(rest)
+        let .Some(size) = parse_count(size_text) else {
+            server_reply(connection, 400, "bad put-batch frame\n")?
+            return
+        }
+        let .Some(compressed_size) = parse_count(compressed_text) else {
+            server_reply(connection, 400, "bad put-batch frame\n")?
+            return
+        }
+        if !is_sha256_hex(hash) {
+            server_reply(connection, 400, "bad hash in put-batch\n")?
+            return
+        }
+        std.sys.Fs.make_dir_all(blob_dir(state.store.destination, hash))?
+        let final_path = blob_path(state.store.destination, hash, size)
+        let partial_path = "$final_path.ddb-partial-$unique_suffix"
+        let partial_file = std.sys.Fs.open(partial_path, .Truncate)?
+        let received = http_body_read_exact_to_file(mut connection, mut stream, compressed_size, move partial_file)?
+        if !received {
+            if std.sys.Fs.exists(partial_path)? {
+                std.sys.Fs.remove(partial_path)?
+            }
+            std.sys.Stdio.eprintln("error: aborted upload of blob $hash discarded")
+            return
+        }
+        let outcome = inflate_blob_to(partial_path, hash, size, state.store.chunk_size, "")?
+        if outcome is .Good {
+            std.sys.Fs.rename(partial_path, final_path)?
+            stored_count += 1
+            continue
+        }
+        std.sys.Fs.remove(partial_path)?
+        server_reply(connection, 400, "blob $hash failed its hash check; not stored\n")?
+        return
+    }
+    server_reply(connection, 200, "stored $stored_count blobs\n")?
+}
+
+// Receive a completed index for one set. Refuses while a running
+// index exists for that set (another backup in progress, or one
+// abandoned -- remove it by hand on the server), and refuses a
+// stamp that already exists. Written temp-then-rename with the
+// stamp mtime, current refreshed the same way, as locally. The
+// index must parse strictly and every referenced blob must
+// already be present and good, so a client cannot publish an
+// index pointing at blobs it never uploaded.
+priv fn server_receive_index(mut state: ServerState, mut connection: HttpConnection, request: HttpMessage, userid: str, set_name: str, stamp: str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if !is_safe_instance_name(set_name) || !is_instance_stamp(stamp) {
+        server_reply(connection, 400, "unsafe set name or stamp\n")?
+        return
+    }
+    let running = InstanceRef { userid: userid.clone(), set_name: set_name.clone(), when: "running" }
+    if std.sys.Fs.exists(index_path_for(state.store.destination, running))? {
+        server_reply(connection, 409, "a backup is already running for set $set_name\n")?
+        return
+    }
+    let instance = InstanceRef { userid: userid.clone(), set_name: set_name.clone(), when: stamp.clone() }
+    if std.sys.Fs.exists(index_path_for(state.store.destination, instance))? {
+        server_reply(connection, 409, "instance $set_name.$stamp already exists\n")?
+        return
+    }
+    let .Some(index_text) = http_read_body_text(mut connection, request, false, largest_index_body)? else {
+        server_reply(connection, 400, "index body too large or not text\n")?
+        return
+    }
+    let parsed = try parse_index_text(index_text)
+    let .Ok(index) = parsed else {
+        server_reply(connection, 400, "index does not parse\n")?
+        return
+    }
+    for entry in index.entries {
+        if entry.kind != "F" {
+            continue
+        }
+        let outcome = inflate_blob(state.store, entry.hash, entry.size, .None, "")?
+        if outcome is .Good {
+            continue
+        }
+        server_reply(connection, 409, "blob ${entry.hash} for ${entry.path} is missing or corrupt; upload blobs before the index\n")?
+        return
+    }
+    std.sys.Fs.make_dir_all("${state.store.destination}/backups/$userid")?
+    let unique_suffix = "${instance_stamp(std.sys.Clock.wall())}-${std.sys.Clock.now()}"
+    write_index_with_stamp_mtime(state.store.destination, instance, stamp, index_text, unique_suffix)?
+    write_index_with_stamp_mtime(state.store.destination, InstanceRef { userid: userid.clone(), set_name: set_name.clone(), when: "current" }, stamp, index_text, unique_suffix)?
+    server_reply(connection, 200, "backup $set_name.$stamp stored\n")?
+}
+
+// rm body: first line "yes" or "dry-run", optional set/when lines
+// "set <name>" / "when <when>", then one pattern per line. Scoped
+// to the authenticated user's instances.
+priv fn server_rm(mut state: ServerState, mut connection: HttpConnection, request: HttpMessage, userid: str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let .Some(body) = http_read_body_text(mut connection, request, false, largest_control_body)? else {
+        server_reply(connection, 400, "bad rm body\n")?
+        return
+    }
+    let options = server_command_options(state.store.destination, false)
+    for line in body.lines() {
+        if line == "yes" {
+            options.yes = true
+            options.dry_run = false
+            continue
+        }
+        if line == "dry-run" {
+            continue
+        }
+        if line.starts_with("set ") {
+            options.set_name = .Some(line[4..line.len()].clone())
+            continue
+        }
+        if line.starts_with("when ") {
+            options.when = .Some(line[5..line.len()].clone())
+            continue
+        }
+        if !line.is_empty() {
+            options.paths.push(line.clone())
+        }
+    }
+    if options.paths.is_empty() {
+        server_reply(connection, 400, "rm needs at least one pattern\n")?
+        return
+    }
+    let report = ""
+    let exit_code = rm_entries_report(options, userid, mut report)?
+    server_reply(connection, if exit_code == 0 { 200 } else { 409 }, report)?
+}
+
+// verify body: optional "set <name>", "when <when>", "verbose"
+// lines. No set means whole-store fsck. A named set is verified
+// under the authenticated user's instances; --when alone matches
+// every set of that user at that when, as locally.
+priv fn server_verify(mut state: ServerState, mut connection: HttpConnection, request: HttpMessage, userid: str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let .Some(body) = http_read_body_text(mut connection, request, false, largest_control_body)? else {
+        server_reply(connection, 400, "bad verify body\n")?
+        return
+    }
+    let options = server_command_options(state.store.destination, false)
+    options.dry_run = false
+    for line in body.lines() {
+        if line == "verbose" {
+            options.verbose = true
+            continue
+        }
+        if line.starts_with("set ") {
+            options.set_name = .Some(line[4..line.len()].clone())
+            continue
+        }
+        if line.starts_with("when ") {
+            options.when = .Some(line[5..line.len()].clone())
+            continue
+        }
+    }
+    // Whole-store fsck goes through verify_report; a named set or
+    // --when selects this user's instances here.
+    if options.set_name.is_none() && options.when.is_none() {
+        let report = ""
+        let exit_code = verify_report(options, mut report)?
+        server_reply(connection, if exit_code == 0 { 200 } else { 409 }, report)?
+        return
+    }
+    let instances = list_instances(state.store.destination)?
+    let own_instances: Vec<InstanceRef> = []
+    for instance in instances {
+        if instance.userid == userid {
+            own_instances.push(instance.clone())
+        }
+    }
+    let selected = matching_instances(own_instances, options.set_name, .Some(when_or_current(options)))
+    if selected.is_empty() {
+        server_reply(connection, 404, "no backup instance matches\n")?
+        return
+    }
+    let report = ""
+    let exit_code = verify_selected_instances(state.store, selected, options.verbose, mut report)?
+    server_reply(connection, if exit_code == 0 { 200 } else { 409 }, report)?
+}
+
+test "allow entry matching" {
+    assert allow_entry_matches("*", "203.0.113.9")
+    assert allow_entry_matches("127.0.0.1", "127.0.0.1")
+    assert !allow_entry_matches("127.0.0.1", "127.0.0.2")
+    assert allow_entry_matches("192.168.0.0/16", "192.168.7.9")
+    assert !allow_entry_matches("192.168.0.0/16", "192.169.7.9")
+    assert allow_entry_matches("10.0.0.0/8", "10.255.0.1")
+    assert !allow_entry_matches("10.0.0.0/8", "::1")
+    assert allow_entry_matches("::1", "::1")
+    assert ipv4_value("256.0.0.1").is_none()
+}
+
+test "path segments decode" {
+    let segments = path_segments("/v2/index/my%20set/current?x=1")
+    assert segments.len() == 4
+    assert segments[2] == "my set"
+    assert percent_decoded("a%2fb") == "a/b"
+}

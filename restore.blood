@@ -35,6 +35,10 @@ pub fn read_index(destination: str, set_name: str, when: str) -> Index needs { s
     parse_index_text(std.sys.Fs.read_text(index_path(destination, set_name, when))?)?
 }
 
+pub fn read_index_instance(destination: str, instance: InstanceRef) -> Index needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    parse_index_text(std.sys.Fs.read_text(index_path_for(destination, instance))?)?
+}
+
 // The same strict parse for index text fetched from a remote
 // server: a malformed line fails the whole read there too.
 pub fn parse_index_text(index_text: str) -> Index needs { std.sys.Stdio } fails { std.Malformed } {

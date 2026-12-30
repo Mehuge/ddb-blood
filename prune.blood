@@ -40,7 +40,7 @@ pub fn referenced_blob_keys(destination: str, instances: Vec<InstanceRef>) -> Ma
         if !is_instance_stamp(instance.when) {
             continue
         }
-        let index = read_index(destination, instance.set_name, instance.when)?
+        let index = read_index_instance(destination, instance)?
         for entry in index.entries {
             if entry.kind == "F" {
                 referenced.insert(blob_key(entry.hash, entry.variant, entry.size), true)
@@ -76,6 +76,15 @@ pub fn clean_action(blob: ScannedBlob, referenced: Map<str, bool>) -> CleanActio
 }
 
 pub fn clean_store(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let report = ""
+    let exit_code = clean_store_report(options, mut report)?
+    std.sys.Stdio.write_out(report)?
+    exit_code
+}
+
+// The report is built as text rather than printed, so the v2
+// server can return it to a remote client verbatim.
+pub fn clean_store_report(options: Options, mut report: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     if options.yes && options.dry_run {
         std.sys.Stdio.eprintln("error: --yes and --dry-run contradict each other")
         return 2
@@ -94,29 +103,29 @@ pub fn clean_store(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, st
         match clean_action(blob, referenced) {
             .KeepReferenced => (),
             .KeepUnrecognised => {
-                std.sys.Stdio.write_out("KEEP ${blob.key} (not a well-formed blob; left alone)\n")?
+                report.push("KEEP ${blob.key} (not a well-formed blob; left alone)\n")
                 unrecognised_count += 1
             },
             .RemoveOrphan => {
                 orphan_count += 1
                 if options.yes {
-                    std.sys.Stdio.write_out("REMOVE ${blob.key}\n")?
+                    report.push("REMOVE ${blob.key}\n")
                     remove_blob_and_empty_directories(store.destination, blob)?
                 }
                 if !options.yes {
-                    std.sys.Stdio.write_out("WOULD REMOVE ${blob.key}\n")?
+                    report.push("WOULD REMOVE ${blob.key}\n")
                 }
             },
         }
     }
     if unrecognised_count > 0 {
-        std.sys.Stdio.write_out("$unrecognised_count unrecognised file(s) left alone.\n")?
+        report.push("$unrecognised_count unrecognised file(s) left alone.\n")
     }
     if options.yes {
-        std.sys.Stdio.write_out("Cleaned $orphan_count orphaned hashes\n")?
+        report.push("Cleaned $orphan_count orphaned hashes\n")
         return 0
     }
-    std.sys.Stdio.write_out("Dry run: $orphan_count orphaned hashes would be removed. Re-run with --yes to delete.\n")?
+    report.push("Dry run: $orphan_count orphaned hashes would be removed. Re-run with --yes to delete.\n")
     0
 }
 
@@ -163,7 +172,7 @@ pub fn rm_instances(instances: Vec<InstanceRef>, set_name: Option<str>, when: Op
         if when is .Some(wanted_when) && wanted_when != "all" && wanted_when != "current" && instance.when != wanted_when {
             continue
         }
-        selected.push(InstanceRef { set_name: instance.set_name.clone(), when: instance.when.clone() })
+        selected.push(InstanceRef { userid: instance.userid.clone(), set_name: instance.set_name.clone(), when: instance.when.clone() })
     }
     if when is .Some(wanted_when) && wanted_when == "current" {
         return newest_instance_per_set(selected)
@@ -176,31 +185,31 @@ priv fn newest_instance_per_set(instances: Vec<InstanceRef>) -> Vec<InstanceRef>
     for instance in instances {
         let replaced = false
         for index in 0..newest.len() {
-            if newest[index].set_name == instance.set_name {
+            if newest[index].set_name == instance.set_name && newest[index].userid == instance.userid {
                 if instance.when > newest[index].when {
-                    newest[index] = InstanceRef { set_name: instance.set_name.clone(), when: instance.when.clone() }
+                    newest[index] = InstanceRef { userid: instance.userid.clone(), set_name: instance.set_name.clone(), when: instance.when.clone() }
                 }
                 replaced = true
             }
         }
         if !replaced {
-            newest.push(InstanceRef { set_name: instance.set_name.clone(), when: instance.when.clone() })
+            newest.push(InstanceRef { userid: instance.userid.clone(), set_name: instance.set_name.clone(), when: instance.when.clone() })
         }
     }
     newest
 }
 
 // The newest timestamped instance of one set, if it has any.
-pub fn newest_instance(instances: Vec<InstanceRef>, set_name: str) -> Option<InstanceRef> {
+pub fn newest_instance_for(instances: Vec<InstanceRef>, userid: str, set_name: str) -> Option<InstanceRef> {
     let newest: Option<InstanceRef> = .None
     for instance in instances {
-        if instance.set_name != set_name || !is_instance_stamp(instance.when) {
+        if instance.userid != userid || instance.set_name != set_name || !is_instance_stamp(instance.when) {
             continue
         }
         if newest is .Some(current_newest) && current_newest.when >= instance.when {
             continue
         }
-        newest = .Some(InstanceRef { set_name: instance.set_name.clone(), when: instance.when.clone() })
+        newest = .Some(InstanceRef { userid: instance.userid.clone(), set_name: instance.set_name.clone(), when: instance.when.clone() })
     }
     newest
 }
@@ -318,8 +327,12 @@ pub fn instance_stamp_timestamp(stamp: str) -> std.time.Timestamp fails { std.Ma
 // Node ddb's chstat does; atime is set with mtime so the file
 // looks untouched since its backup.
 pub fn write_index_with_stamp_mtime(destination: str, instance: InstanceRef, stamp_for_mtime: str, index_text: str, unique_suffix: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let path = index_path(destination, instance.set_name, instance.when)
-    let temporary_path = "${destination}/backups/.${instance.set_name}.${instance.when}.ddb-partial-$unique_suffix"
+    let path = index_path_for(destination, instance)
+    let temporary_directory = "${destination}/backups"
+    if !instance.userid.is_empty() {
+        temporary_directory = "${destination}/backups/${instance.userid}"
+    }
+    let temporary_path = "$temporary_directory/.${instance.set_name}.${instance.when}.ddb-partial-$unique_suffix"
     let original_mode: Option<u32> = .None
     let original_stat = try std.sys.Fs.stat(path)
     if original_stat is .Ok(stat) && stat.mode != 0 {
@@ -338,7 +351,7 @@ pub fn write_index_with_stamp_mtime(destination: str, instance: InstanceRef, sta
 // for ls-by-date ordering. Used by backup (stamped index and
 // current) and by rm's index rewrite.
 pub fn set_index_mtime_to_stamp(destination: str, instance: InstanceRef, stamp: str) needs { std.sys.Fs, std.sys.Stdio } {
-    let path = index_path(destination, instance.set_name, instance.when)
+    let path = index_path_for(destination, instance)
     let stamp_time = try instance_stamp_timestamp(stamp)
     if stamp_time is .Err(_) {
         std.sys.Stdio.eprintln("error: could not set times on $path")
@@ -352,6 +365,16 @@ pub fn set_index_mtime_to_stamp(destination: str, instance: InstanceRef, stamp: 
 }
 
 pub fn rm_entries(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let report = ""
+    let exit_code = rm_entries_report(options, "", mut report)?
+    std.sys.Stdio.write_out(report)?
+    exit_code
+}
+
+// only_userid scopes the rm to one server user's instances (empty
+// means every instance, the local command). Report as text, as
+// with clean, for the v2 server to return.
+pub fn rm_entries_report(options: Options, only_userid: str, mut report: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     if options.yes && options.dry_run {
         std.sys.Stdio.eprintln("error: --yes and --dry-run contradict each other")
         return 2
@@ -361,9 +384,15 @@ pub fn rm_entries(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std
         return 2
     }
     let .Some(store) = require_store(options.destination, false)? else { return 1 }
-    let instances = list_instances(store.destination)?
-    if !no_backup_running(instances) {
+    let all_instances = list_instances(store.destination)?
+    if !no_backup_running(all_instances) {
         return 1
+    }
+    let instances: Vec<InstanceRef> = []
+    for instance in all_instances {
+        if only_userid.is_empty() || instance.userid == only_userid {
+            instances.push(instance.clone())
+        }
     }
     let selected = rm_instances(instances, options.set_name, options.when)
     if selected.is_empty() {
@@ -382,7 +411,7 @@ pub fn rm_entries(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std
     }
     let total_removed: u64 = 0
     for instance in selected {
-        let index = read_index(store.destination, instance.set_name, instance.when)?
+        let index = read_index_instance(store.destination, instance)?
         for entry in index.entries {
             for pattern_index in 0..options.paths.len() {
                 if rm_pattern_matches(options.paths[pattern_index], entry) {
@@ -393,7 +422,7 @@ pub fn rm_entries(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std
         let (kept_entries, removed_count) = entries_after_rm(index.entries, options.paths)
         total_removed += removed_count
         plans.push(RmPlan {
-            instance: InstanceRef { set_name: instance.set_name.clone(), when: instance.when.clone() },
+            instance: InstanceRef { userid: instance.userid.clone(), set_name: instance.set_name.clone(), when: instance.when.clone() },
             index: index,
             kept_entries: kept_entries,
             removed_count: removed_count,
@@ -423,52 +452,52 @@ pub fn rm_entries(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std
                 continue
             }
             if options.yes {
-                std.sys.Stdio.write_out("REMOVE ${plan.instance.set_name}.${plan.instance.when} ${entry.hash}.${entry.variant}.${entry.size} ${entry.path}\n")?
+                report.push("REMOVE ${instance_set_label(plan.instance)}.${plan.instance.when} ${entry.hash}.${entry.variant}.${entry.size} ${entry.path}\n")
             }
             if !options.yes {
-                std.sys.Stdio.write_out("WOULD REMOVE ${plan.instance.set_name}.${plan.instance.when} ${entry.hash}.${entry.variant}.${entry.size} ${entry.path}\n")?
+                report.push("WOULD REMOVE ${instance_set_label(plan.instance)}.${plan.instance.when} ${entry.hash}.${entry.variant}.${entry.size} ${entry.path}\n")
             }
         }
     }
     if !options.yes {
-        std.sys.Stdio.write_out("Dry run: $total_removed entries would be removed from ${selected.len()} instances. Re-run with --yes to remove. Blobs are left for clean.\n")?
+        report.push("Dry run: $total_removed entries would be removed from ${selected.len()} instances. Re-run with --yes to remove. Blobs are left for clean.\n")
         return 0
     }
     let unique_suffix = "${instance_stamp(std.sys.Clock.wall())}-${std.sys.Clock.now()}"
-    let rewritten_sets: Vec<str> = []
+    let rewritten_sets: Vec<InstanceRef> = []
     for plan in plans {
         if plan.removed_count == 0 {
             continue
         }
         write_index_with_stamp_mtime(store.destination, plan.instance, plan.instance.when, rewritten_index_text(plan.index, plan.kept_entries), unique_suffix)?
         let already_listed = false
-        for set_name in rewritten_sets {
-            if set_name == plan.instance.set_name {
+        for rewritten in rewritten_sets {
+            if rewritten.set_name == plan.instance.set_name && rewritten.userid == plan.instance.userid {
                 already_listed = true
             }
         }
         if !already_listed {
-            rewritten_sets.push(plan.instance.set_name.clone())
+            rewritten_sets.push(InstanceRef { userid: plan.instance.userid.clone(), set_name: plan.instance.set_name.clone(), when: plan.instance.when.clone() })
         }
     }
     // Refresh current for each rewritten set whose newest
     // instance was among those rewritten: current is a copy of
     // that instance, with its mtime.
-    for set_name in rewritten_sets {
-        let .Some(newest) = newest_instance(instances, set_name) else { continue }
+    for rewritten in rewritten_sets {
+        let .Some(newest) = newest_instance_for(instances, rewritten.userid, rewritten.set_name) else { continue }
         let newest_was_rewritten = false
         for plan in plans {
-            if plan.removed_count > 0 && plan.instance.set_name == set_name && plan.instance.when == newest.when {
+            if plan.removed_count > 0 && plan.instance.set_name == rewritten.set_name && plan.instance.userid == rewritten.userid && plan.instance.when == newest.when {
                 newest_was_rewritten = true
             }
         }
         if !newest_was_rewritten {
             continue
         }
-        let newest_text = std.sys.Fs.read_text(index_path(store.destination, set_name, newest.when))?
-        write_index_with_stamp_mtime(store.destination, InstanceRef { set_name: set_name.clone(), when: "current" }, newest.when, newest_text, unique_suffix)?
+        let newest_text = std.sys.Fs.read_text(index_path_for(store.destination, newest))?
+        write_index_with_stamp_mtime(store.destination, InstanceRef { userid: rewritten.userid.clone(), set_name: rewritten.set_name.clone(), when: "current" }, newest.when, newest_text, unique_suffix)?
     }
-    std.sys.Stdio.write_out("Removed $total_removed entries from ${selected.len()} instances. Blobs are left for clean.\n")?
+    report.push("Removed $total_removed entries from ${selected.len()} instances. Blobs are left for clean.\n")
     0
 }
 
@@ -500,12 +529,12 @@ test "clean action selection" {
 
 test "rm instance selection" {
     let instances: Vec<InstanceRef> = [
-        InstanceRef { set_name: "alpha", when: "20261229T120000000Z" },
-        InstanceRef { set_name: "alpha", when: "20261230T120000000Z" },
-        InstanceRef { set_name: "alpha", when: "current" },
-        InstanceRef { set_name: "beta", when: "20261230T120000000Z" },
-        InstanceRef { set_name: "beta", when: "current" },
-        InstanceRef { set_name: "beta", when: "running" },
+        InstanceRef { userid: "", set_name: "alpha", when: "20261229T120000000Z" },
+        InstanceRef { userid: "", set_name: "alpha", when: "20261230T120000000Z" },
+        InstanceRef { userid: "", set_name: "alpha", when: "current" },
+        InstanceRef { userid: "", set_name: "beta", when: "20261230T120000000Z" },
+        InstanceRef { userid: "", set_name: "beta", when: "current" },
+        InstanceRef { userid: "", set_name: "beta", when: "running" },
     ]
     // Neither flag: every timestamped instance, never current/running.
     assert rm_instances(instances, .None, .None).len() == 3
@@ -524,9 +553,9 @@ test "rm instance selection" {
     // Both flags: exactly one.
     assert rm_instances(instances, .Some("alpha"), .Some("20261229T120000000Z")).len() == 1
     assert rm_instances(instances, .Some("gamma"), .None).is_empty()
-    let .Some(newest_alpha) = newest_instance(instances, "alpha") else { assert false }
+    let .Some(newest_alpha) = newest_instance_for(instances, "", "alpha") else { assert false }
     assert newest_alpha.when == "20261230T120000000Z"
-    assert newest_instance(instances, "gamma").is_none()
+    assert newest_instance_for(instances, "", "gamma").is_none()
 }
 
 priv fn rm_test_entry(kind: str, path: str, size: u64) -> Entry {

@@ -15,7 +15,17 @@ pub fn blob_dir(destination: str, hash: str) -> str {
 }
 
 pub fn index_path(destination: str, set_name: str, when: str) -> str {
-    "${destination}/backups/${set_name}.${when}"
+    index_path_for(destination, InstanceRef { userid: "", set_name: set_name.clone(), when: when.clone() })
+}
+
+// Authenticated server backups live under backups/<userid>/, as
+// Node ddb lays them out; local backups at the top level (userid
+// empty). Both are plain index files in the same format.
+pub fn index_path_for(destination: str, instance: InstanceRef) -> str {
+    if instance.userid.is_empty() {
+        return "${destination}/backups/${instance.set_name}.${instance.when}"
+    }
+    "${destination}/backups/${instance.userid}/${instance.set_name}.${instance.when}"
 }
 
 // A set name or instance stamp becomes part of a file name under
@@ -247,6 +257,18 @@ pub fn inflate_blob_to_stdout(store: Store, hash: str, size: u64) -> BlobOutcome
     let blob_file = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move blob_file)
     inflate_open_blob(blob_file, .Stdout, blob_size, hash, size, store.chunk_size)?
+}
+
+// Inflate a blob file at an explicit path to stdout (remote cat
+// downloads to a temp file first, then this hash-checks it).
+pub fn inflate_blob_file_to_stdout(path: str, hash: str, size: u64) -> BlobOutcome needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? {
+        return .Missing
+    }
+    let blob_size = std.sys.Fs.stat(path)?.len
+    let blob_file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move blob_file)
+    inflate_open_blob(blob_file, .Stdout, blob_size, hash, size, default_chunk_size)?
 }
 
 pub fn inflate_open_blob(blob_file: std.os.Fd, move output: InflatedOutput, blob_size: u64, hash: str, size: u64, chunk_size: u64) -> BlobOutcome needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
