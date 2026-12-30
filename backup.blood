@@ -147,7 +147,7 @@ pub fn walk(directory: str, relative_path: str, mut run: BackupRun, mut stats: S
     let directory_stat = std.sys.Fs.stat(directory)?
     stats.folders += 1
     let directory_mtime = iso_millis(directory_stat.modified)
-    let directory_owner = recorded_owner(directory)?
+    let directory_owner = get_owner(directory)?
     append_entry(mut index_text, Entry {
         kind: "D",
         uid: directory_owner.uid,
@@ -239,7 +239,7 @@ pub fn backup_file(file_path: str, relative_path: str, mut run: BackupRun, mut s
         stats.stored_files += 1
         stats.stored_bytes += file_size
     }
-    let file_owner = recorded_owner(file_path)?
+    let file_owner = get_owner(file_path)?
     append_entry(mut index_text, Entry {
         kind: "F",
         uid: file_owner.uid,

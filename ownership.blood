@@ -37,7 +37,7 @@ pub fn no_owner() -> Owner {
 // stat_uid/stat_gid readers for the raw buffer, so this needs no
 // hand-rolled stat layout. lstat rather than stat, as Node ddb's
 // stats come from lstat: the entry describes the path itself.
-pub fn recorded_owner(path: str) -> Owner needs { std.sys.FsSys } fails { std.os.Errno } {
+pub fn get_owner(path: str) -> Owner needs { std.sys.FsSys } fails { std.os.Errno } {
     if std.os.target() is .Windows {
         return no_owner()
     }
@@ -53,7 +53,7 @@ pub fn recorded_owner(path: str) -> Owner needs { std.sys.FsSys } fails { std.os
 // records no owner (empty uid or gid), which restore skips
 // silently; parse_entry rejects non-numeric owners, so a recorded
 // pair always parses.
-pub fn entry_owner_ids(entry: Entry) -> Option<(u32, u32)> {
+pub fn get_entry_owner_ids(entry: Entry) -> Option<(u32, u32)> {
     let .Some(uid) = parse_owner_id(entry.uid) else { return .None }
     let .Some(gid) = parse_owner_id(entry.gid) else { return .None }
     .Some((uid, gid))
@@ -109,8 +109,8 @@ pub fn apply_entry_ownership(path: str, entry: Entry) needs { std.sys.FsSys, Own
     if std.os.target() is .Wasm {
         return
     }
-    let .Some((recorded_uid, recorded_gid)) = entry_owner_ids(entry) else { return }
-    let current_owner = try recorded_owner(path)
+    let .Some((recorded_uid, recorded_gid)) = get_entry_owner_ids(entry) else { return }
+    let current_owner = try get_owner(path)
     if current_owner is .Ok(owner) && !chown_needed(recorded_uid, recorded_gid, owner) {
         return
     }
@@ -137,7 +137,7 @@ test "entry owner ids" {
         variant: 0,
         path: "x.txt",
     }
-    let .Some((uid, gid)) = entry_owner_ids(recorded_entry) else { assert false }
+    let .Some((uid, gid)) = get_entry_owner_ids(recorded_entry) else { assert false }
     assert uid == 501
     assert gid == 20
     // No recorded owner: nothing for restore to do.
@@ -151,7 +151,7 @@ test "entry owner ids" {
         variant: 0,
         path: "x.txt",
     }
-    assert entry_owner_ids(unrecorded_entry).is_none()
+    assert get_entry_owner_ids(unrecorded_entry).is_none()
     // Half-recorded is not an owner either.
     let half_recorded_entry = Entry {
         kind: "F",
@@ -164,7 +164,7 @@ test "entry owner ids" {
         variant: 0,
         path: "x.txt",
     }
-    assert entry_owner_ids(half_recorded_entry).is_none()
+    assert get_entry_owner_ids(half_recorded_entry).is_none()
     assert is_owner_id("")
     assert is_owner_id("0")
     assert is_owner_id("4294967295")

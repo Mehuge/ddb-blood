@@ -53,7 +53,7 @@ pub fn parse_entry(line: str) -> Option<Entry> {
     if !is_iso_timestamp(ctime) || !is_iso_timestamp(mtime) {
         return .None
     }
-    let (uid, gid, mode) = owner_mode_parts(owner_mode)
+    let (uid, gid, mode) = split_owner_mode(owner_mode)
     if !is_octal_mode(mode) || !is_owner_id(uid) || !is_owner_id(gid) {
         return .None
     }
@@ -149,7 +149,7 @@ pub fn is_safe_relative_path(path: str, allow_empty: bool) -> bool {
 // Split the "uid:gid:mode" token. Windows-written and older
 // indexes have "::mode", so both owners come back empty there; a
 // token with no colons at all is all mode, with empty owners.
-pub fn owner_mode_parts(owner_mode_token: str) -> (str, str, str) {
+pub fn split_owner_mode(owner_mode_token: str) -> (str, str, str) {
     let fields = owner_mode_token.split(":")
     if fields.len() >= 3 {
         return (fields[0].clone(), fields[1].clone(), fields[fields.len() - 1].clone())

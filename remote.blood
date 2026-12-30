@@ -368,7 +368,7 @@ priv fn remote_walk_v1(directory: str, relative_path: str, mut run: RemoteBackup
     let directory_stat = std.sys.Fs.stat(directory)?
     stats.folders += 1
     let directory_mtime = iso_millis(directory_stat.modified)
-    let directory_owner = recorded_owner(directory)?
+    let directory_owner = get_owner(directory)?
     remote_send_entry_v1(run, Entry {
         kind: "D",
         uid: directory_owner.uid,
@@ -456,7 +456,7 @@ priv fn remote_backup_file_v1(file_path: str, relative_path: str, mut run: Remot
         stats.stored_files += 1
         stats.stored_bytes += file_size
     }
-    let file_owner = recorded_owner(file_path)?
+    let file_owner = get_owner(file_path)?
     remote_send_entry_v1(run, Entry {
         kind: "F",
         uid: file_owner.uid,
@@ -970,7 +970,7 @@ priv fn remote_walk_v2(directory: str, relative_path: str, mut run: RemoteBackup
     let directory_stat = std.sys.Fs.stat(directory)?
     stats.folders += 1
     let directory_mtime = iso_millis(directory_stat.modified)
-    let directory_owner = recorded_owner(directory)?
+    let directory_owner = get_owner(directory)?
     append_entry(mut index_text, Entry {
         kind: "D",
         uid: directory_owner.uid,
@@ -1049,7 +1049,7 @@ priv fn remote_backup_file_v2(file_path: str, relative_path: str, mut run: Remot
     }
     stats.files += 1
     stats.bytes += file_size
-    let file_owner = recorded_owner(file_path)?
+    let file_owner = get_owner(file_path)?
     append_entry(mut index_text, Entry {
         kind: "F",
         uid: file_owner.uid,
