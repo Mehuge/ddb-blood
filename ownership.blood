@@ -5,8 +5,10 @@ namespace ddb_blood
 // gid_t are 32-bit on Linux and macOS. A negative result fails with
 // errno, as with std's own extern services. There is no chown on
 // Windows, so the declaration is target-gated and every call site
-// is behind ownership_applies, which the compiler folds per target
-// before checking reachability.
+// tests std.os.target() directly: the compiler's target pruning
+// folds `std.os.target() is .Windows` before checking foreign
+// symbol reachability, but not the same test hidden behind a
+// helper function (that broke the Windows build once).
 pub extern service OwnershipSys {
     @target(os = "linux", os = "macos") fn chown(path: std.ffi.CStr, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "chown";
 }
@@ -26,9 +28,9 @@ pub fn no_owner() -> Owner {
 // Ownership is recorded and restored on Linux and macOS only.
 // Windows has no uid/gid to record, so entries written there keep
 // the empty "::mode" form and restore skips ownership entirely.
-pub fn ownership_applies(operating_system: std.os.Os) -> bool {
-    operating_system is .Linux || operating_system is .MacOs
-}
+// The guards below test std.os.target() directly rather than
+// through a helper, because target pruning only folds the direct
+// test; see the OwnershipSys comment above.
 
 // The owner to record for a source path. std.sys.Stat does not
 // expose uid/gid, but std binds lstat itself and ships
@@ -36,7 +38,10 @@ pub fn ownership_applies(operating_system: std.os.Os) -> bool {
 // hand-rolled stat layout. lstat rather than stat, as Node ddb's
 // stats come from lstat: the entry describes the path itself.
 pub fn recorded_owner(path: str) -> Owner needs { std.sys.FsSys } fails { std.os.Errno } {
-    if !ownership_applies(std.os.target()) {
+    if std.os.target() is .Windows {
+        return no_owner()
+    }
+    if std.os.target() is .Wasm {
         return no_owner()
     }
     let raw_stat = std.sys.CStat { words: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
@@ -98,7 +103,10 @@ pub fn chown_needed(recorded_uid: u32, recorded_gid: u32, current_owner: Owner) 
 // bits and would undo a mode applied first. Entries with no
 // recorded owner, and every entry on Windows, are skipped silently.
 pub fn apply_entry_ownership(path: str, entry: Entry) needs { std.sys.FsSys, OwnershipSys, std.sys.Stdio } {
-    if !ownership_applies(std.os.target()) {
+    if std.os.target() is .Windows {
+        return
+    }
+    if std.os.target() is .Wasm {
         return
     }
     let .Some((recorded_uid, recorded_gid)) = entry_owner_ids(entry) else { return }
@@ -114,13 +122,6 @@ pub fn apply_entry_ownership(path: str, entry: Entry) needs { std.sys.FsSys, Own
     if chown_result.is_none() {
         std.sys.Stdio.eprintln("error: could not set ownership on $path")
     }
-}
-
-test "ownership applies" {
-    assert ownership_applies(.Linux)
-    assert ownership_applies(.MacOs)
-    assert !ownership_applies(.Windows)
-    assert !ownership_applies(.Wasm)
 }
 
 test "entry owner ids" {
