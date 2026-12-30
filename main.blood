@@ -8,6 +8,10 @@ ddb (Blood rewrite, local hash-v5 only)
   ddb verify  DEST [--set-name NAME] [--when current|STAMP] [--verbose]
   ddb list    DEST [--set-name NAME] [--when current|STAMP] [--exclude PATTERN] [--include PATTERN]...
   ddb cat     DEST [--set-name NAME] [--when current|STAMP] PATH...
+  ddb clean   DEST [--dry-run] [--yes]
+  ddb rm      DEST [--set-name NAME] [--when current|STAMP|all] [--dry-run] [--yes] PATH...
+
+clean and rm preview by default and only delete with --yes.
 """
 }
 
@@ -32,6 +36,11 @@ pub struct Options {
     pub terse: bool
     pub check_hash: bool
     pub force: bool
+    // clean/rm: --yes actually deletes; without it (or with an
+    // explicit --dry-run) they only preview. Both together is a
+    // contradiction and an error, never silently one or the other.
+    pub yes: bool
+    pub dry_run: bool
 }
 
 // .None means the arguments were not understood: an unknown flag, a flag
@@ -53,6 +62,8 @@ pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
         terse: false,
         check_hash: false,
         force: false,
+        yes: false,
+        dry_run: false,
     }
     let argument_index: u64 = 0
     while argument_index < arguments.len() {
@@ -79,6 +90,16 @@ pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
         }
         if argument == "--force" {
             options.force = true
+            argument_index += 1
+            continue
+        }
+        if argument == "--yes" {
+            options.yes = true
+            argument_index += 1
+            continue
+        }
+        if argument == "--dry-run" {
+            options.dry_run = true
             argument_index += 1
             continue
         }
@@ -120,7 +141,7 @@ pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
             argument_index += 1
             continue
         }
-        if options.command == "cat" {
+        if options.command == "cat" || options.command == "rm" {
             options.paths.push(argument.clone())
             argument_index += 1
             continue
@@ -191,6 +212,20 @@ pub fn run(arguments: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, Ownersh
             return 2
         }
         return cat_files(options)?
+    }
+    if options.command == "clean" {
+        if options.destination.is_empty() {
+            std.sys.Stdio.eprintln("error: clean needs DEST")
+            return 2
+        }
+        return clean_store(options)?
+    }
+    if options.command == "rm" {
+        if options.destination.is_empty() || options.paths.is_empty() {
+            std.sys.Stdio.eprintln("error: rm needs DEST PATH...")
+            return 2
+        }
+        return rm_entries(options)?
     }
     std.sys.Stdio.eprintln(usage())
     2
@@ -264,4 +299,14 @@ test "parse args set-name and when presence" {
     assert cat.paths[0] == "a.txt"
     assert cat.paths[1] == "sub/b.txt"
     assert parse_args(["list", "/dest", "extra"]).is_none()
+    let .Some(rm) = parse_args(["rm", "/dest", "--set-name", "alpha", "--when", "all", "--dry-run", "sub/nested.txt", "**/*.log"]) else { assert false }
+    assert rm.destination == "/dest"
+    assert rm.paths.len() == 2
+    assert rm.paths[0] == "sub/nested.txt"
+    assert rm.dry_run
+    assert !rm.yes
+    let .Some(clean) = parse_args(["clean", "/dest", "--yes"]) else { assert false }
+    assert clean.yes
+    assert !clean.dry_run
+    assert parse_args(["clean", "/dest", "extra"]).is_none()
 }

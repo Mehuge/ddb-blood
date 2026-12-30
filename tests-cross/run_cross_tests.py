@@ -1328,6 +1328,223 @@ def case_verify_when_current_all_sets(context, impl):
           % (impl.name, no_match.stdout))
 
 
+
+def plant_orphan_blob(destination):
+    """A well-formed blob no index references, in its own aa/bb dirs."""
+    orphan_dir = Path(destination) / "files.db" / "ff" / "ff"
+    orphan_dir.mkdir(parents=True, exist_ok=True)
+    orphan = orphan_dir / (("f" * 60) + ".4")
+    orphan.write_bytes(gzip.compress(b"junk"))
+    return orphan
+
+
+def stamp_epoch_seconds(stamp):
+    """Epoch seconds named by an instance stamp (UTC, millisecond part
+    dropped)."""
+    import calendar
+    parts = (int(stamp[0:4]), int(stamp[4:6]), int(stamp[6:8]),
+             int(stamp[9:11]), int(stamp[11:13]), int(stamp[13:15]),
+             0, 0, 0)
+    return calendar.timegm(parts) + int(stamp[15:18]) / 1000.0
+
+
+def index_stats(destination, set_name="default", when="current"):
+    index_path = Path(destination) / "backups" / ("%s.%s" % (set_name, when))
+    for line in index_path.read_text(encoding="utf-8").splitlines():
+        if line.startswith("V2 STATUS OK "):
+            return json.loads(line[len("V2 STATUS OK "):])
+    raise CaseFailure("no STATUS line in %s" % index_path)
+
+
+def case_clean_deletes_orphans_with_yes(context, impl):
+    case_dir, destination = make_two_set_destination(context, impl, "clean")
+    orphan = plant_orphan_blob(destination)
+    referenced_before = blob_files(destination)
+    check(orphan in referenced_before, "orphan was not planted")
+
+    cleaned = impl.run_expect_success(["clean", destination, "--yes"], "clean")
+    check(not orphan.exists(),
+          "clean --yes (%s) left the orphan blob:\n%s"
+          % (impl.name, cleaned.stdout))
+    check(not (destination / "files.db" / "ff" / "ff").exists(),
+          "clean --yes (%s) left empty blob directories" % impl.name)
+    check(len(blob_files(destination)) == len(referenced_before) - 1,
+          "clean --yes (%s) removed a referenced blob" % impl.name)
+    fsck = impl.run(["verify", destination])
+    check(fsck.returncode == 0
+          and re.search(r"Orphaned 0 Damaged 0 Missing 0", fsck.stdout),
+          "fsck after clean (%s):\n%s\n%s"
+          % (impl.name, fsck.stdout, fsck.stderr))
+
+
+def case_clean_dry_run_deletes_nothing(context, impl):
+    # Preview is the default and --dry-run spells it out: nothing is
+    # deleted until --yes, and files that are not well-formed blobs
+    # are reported and left alone even then. Node's clean drops its
+    # options on the way through (BackupTarget.clean takes none), so
+    # --dry-run deletes immediately, stray files included (known
+    # divergence, XFAIL there; verified 2026-12-30).
+    case_dir, destination = make_two_set_destination(
+        context, impl, "clean-dry")
+    orphan = plant_orphan_blob(destination)
+    stray = destination / "files.db" / "stray.txt"
+    stray.write_text("not a blob\n")
+
+    preview = impl.run_expect_success(
+        ["clean", destination, "--dry-run"], "clean --dry-run")
+    check(orphan.exists() and stray.exists(),
+          "clean --dry-run (%s) deleted something:\n%s"
+          % (impl.name, preview.stdout))
+    bare = impl.run_expect_success(["clean", destination], "clean")
+    check(orphan.exists(),
+          "bare clean (%s) deleted the orphan without --yes:\n%s"
+          % (impl.name, bare.stdout))
+
+    cleaned = impl.run_expect_success(["clean", destination, "--yes"], "clean")
+    check(not orphan.exists(),
+          "clean --yes (%s) left the orphan:\n%s"
+          % (impl.name, cleaned.stdout))
+    check(stray.exists(),
+          "clean --yes (%s) deleted a stray non-blob file" % impl.name)
+
+
+def case_clean_refuses_corrupt_index(context, impl):
+    # A corrupt index means the reference set cannot be trusted, so
+    # clean must refuse rather than guess. Node ignores the garbage
+    # line and deletes the orphan anyway (known divergence, XFAIL
+    # there; verified 2026-12-30).
+    case_dir, destination = make_two_set_destination(
+        context, impl, "clean-corrupt")
+    orphan = plant_orphan_blob(destination)
+    stamps = instance_stamps(destination, "alpha")
+    index_path = destination / "backups" / ("alpha." + stamps[0])
+    with open(index_path, "a", encoding="utf-8") as index_file:
+        index_file.write("GARBAGE LINE\n")
+
+    cleaned = impl.run(["clean", destination, "--yes"])
+    check(cleaned.returncode != 0 and orphan.exists(),
+          "clean (%s) with a corrupt index exited %d, orphan exists=%s:\n%s\n%s"
+          % (impl.name, cleaned.returncode, orphan.exists(),
+             cleaned.stdout, cleaned.stderr))
+
+
+def case_rm_removes_entries_from_all_instances(context, impl):
+    case_dir = context.fresh_dir("rm-" + impl.name)
+    source = case_dir / "source"
+    write_file(source / "a.txt", "alpha a\n")
+    write_file(source / "sub" / "nested.txt", "nested\n")
+    destination = case_dir / "destination"
+    impl.backup(destination, source, set_name="alpha")
+    write_file(source / "a.txt", "alpha a, longer\n")
+    time.sleep(0.05)
+    impl.backup(destination, source, set_name="alpha")
+    stamps = instance_stamps(destination, "alpha")
+    check(len(stamps) == 2, "expected 2 alpha instances, got %s" % stamps)
+    nested_entry = [e for e in read_index_entries(destination, set_name="alpha")
+                    if e["path"] == "sub/nested.txt"][0]
+    nested_blob = blob_path_for(destination, nested_entry)
+
+    # Preview first: explicit --dry-run for both, and for Blood the
+    # bare form previews too (Node's bare rm prompts per entry).
+    preview = impl.run_expect_success(
+        ["rm", destination, "--dry-run", "sub/nested.txt"], "rm --dry-run")
+    check("sub/nested.txt" in preview.stdout,
+          "rm --dry-run (%s) did not list the entry:\n%s"
+          % (impl.name, preview.stdout))
+    if impl.name == "blood":
+        bare = impl.run_expect_success(
+            ["rm", destination, "sub/nested.txt"], "rm")
+        check("WOULD REMOVE" in bare.stdout,
+              "bare rm (blood) did not preview:\n%s" % bare.stdout)
+    for stamp in stamps + ["current"]:
+        paths = [e["path"] for e in
+                 read_index_entries(destination, set_name="alpha", when=stamp)]
+        check("sub/nested.txt" in paths,
+              "rm preview (%s) already removed the entry from %s"
+              % (impl.name, stamp))
+
+    removed = impl.run_expect_success(
+        ["rm", destination, "--yes", "sub/nested.txt"], "rm --yes")
+    for stamp in stamps + ["current"]:
+        paths = [e["path"] for e in
+                 read_index_entries(destination, set_name="alpha", when=stamp)]
+        check("sub/nested.txt" not in paths and "a.txt" in paths,
+              "rm --yes (%s) left %s in %s" % (impl.name, paths, stamp))
+    stats = index_stats(destination, set_name="alpha")
+    check(stats["files"] == 1,
+          "rm --yes (%s) left stale stats files=%s"
+          % (impl.name, stats.get("files")))
+
+    # Index mtimes stay at their instance timestamps, so ls by date
+    # sorts in backup order (Blood sets them exactly; Node preserves
+    # the original mtime, which is within a second or so).
+    for stamp in stamps:
+        index_path = destination / "backups" / ("alpha." + stamp)
+        drift = abs(index_path.stat().st_mtime - stamp_epoch_seconds(stamp))
+        check(drift < 5,
+              "index %s (%s) mtime drifted %.3fs from its stamp"
+              % (stamp, impl.name, drift))
+    current_path = destination / "backups" / "alpha.current"
+    drift = abs(current_path.stat().st_mtime
+                - stamp_epoch_seconds(stamps[-1]))
+    check(drift < 5,
+          "current index (%s) mtime drifted %.3fs from newest stamp"
+          % (impl.name, drift))
+
+    # rm edits indexes only; the blob stays until clean.
+    check(nested_blob.exists(),
+          "rm --yes (%s) deleted the blob itself" % impl.name)
+    restored = case_dir / "restored"
+    impl.restore(destination, restored, set_name="alpha")
+    check((restored / "a.txt").exists()
+          and not (restored / "sub" / "nested.txt").exists(),
+          "restore after rm (%s) has the wrong files" % impl.name)
+    impl.run_expect_success(["clean", destination, "--yes"], "clean")
+    check(not nested_blob.exists(),
+          "clean after rm (%s) left the orphaned blob" % impl.name)
+    fsck = impl.run(["verify", destination])
+    check(fsck.returncode == 0
+          and re.search(r"Orphaned 0 Damaged 0 Missing 0", fsck.stdout),
+          "fsck after rm+clean (%s):\n%s\n%s"
+          % (impl.name, fsck.stdout, fsck.stderr))
+
+
+def case_rm_when_current_edits_newest_instance(context, impl):
+    # --when current removes from the newest timestamped instance
+    # and refreshes current from it; older instances keep the entry.
+    # Node edits only the .current log itself, leaving every
+    # timestamped instance untouched (known divergence, XFAIL there;
+    # verified 2026-12-30).
+    case_dir = context.fresh_dir("rm-current-" + impl.name)
+    source = case_dir / "source"
+    write_file(source / "a.txt", "alpha a\n")
+    write_file(source / "sub" / "nested.txt", "nested\n")
+    destination = case_dir / "destination"
+    impl.backup(destination, source, set_name="alpha")
+    write_file(source / "a.txt", "alpha a, longer\n")
+    time.sleep(0.05)
+    impl.backup(destination, source, set_name="alpha")
+    stamps = instance_stamps(destination, "alpha")
+    check(len(stamps) == 2, "expected 2 alpha instances, got %s" % stamps)
+
+    impl.run_expect_success(
+        ["rm", destination, "--set-name", "alpha", "--when", "current",
+         "--yes", "sub/nested.txt"], "rm --when current --yes")
+    newest_paths = [e["path"] for e in read_index_entries(
+        destination, set_name="alpha", when=stamps[-1])]
+    current_paths = [e["path"] for e in
+                     read_index_entries(destination, set_name="alpha")]
+    oldest_paths = [e["path"] for e in read_index_entries(
+        destination, set_name="alpha", when=stamps[0])]
+    check("sub/nested.txt" not in newest_paths
+          and "sub/nested.txt" not in current_paths,
+          "rm --when current (%s) left the entry in newest/current: %s / %s"
+          % (impl.name, newest_paths, current_paths))
+    check("sub/nested.txt" in oldest_paths,
+          "rm --when current (%s) removed the entry from the older "
+          "instance too" % impl.name)
+
+
 # --------------------------------------------------------------------------
 # Case registry and runner
 # --------------------------------------------------------------------------
@@ -1368,6 +1585,16 @@ CASES = [
     ("verify fsck whole store", "single", case_verify_fsck),
     ("verify --when current all sets", "single",
      case_verify_when_current_all_sets),
+    ("clean deletes orphans with --yes", "single",
+     case_clean_deletes_orphans_with_yes),
+    ("clean dry-run deletes nothing", "single",
+     case_clean_dry_run_deletes_nothing),
+    ("clean refuses corrupt index", "single",
+     case_clean_refuses_corrupt_index),
+    ("rm removes entries from all instances", "single",
+     case_rm_removes_entries_from_all_instances),
+    ("rm --when current edits newest instance", "single",
+     case_rm_when_current_edits_newest_instance),
     ("modified/added/removed between backups", "single",
      case_modified_and_removed_between_backups),
     ("multiple sets and instances", "single", case_multiple_sets_and_instances),
@@ -1430,6 +1657,24 @@ KNOWN_DIVERGENCES = {
         "with identical content does not rewrite a corrupt blob "
         "(backed up 0 files, blob stays damaged). Blood checks the "
         "existing blob when storing and rewrites it if damaged",
+    ("clean dry-run deletes nothing", "node"):
+        "Node's clean drops its options (cmd-clean passes them to "
+        "BackupTarget.clean(), which takes none), so --dry-run is "
+        "silently ignored and orphans are deleted immediately, "
+        "stray non-blob files included (its keyFromFile invents a "
+        "key for any file name). Blood previews by default, "
+        "deletes only under --yes, and reports non-blob files "
+        "without touching them",
+    ("clean refuses corrupt index", "node"):
+        "Node's clean ignores a garbage index line and deletes "
+        "orphans against a reference set it could not fully read. "
+        "Blood fails the index read and refuses to clean at all",
+    ("rm --when current edits newest instance", "node"):
+        "Node's rm --when current rewrites only the .current log, "
+        "leaving every timestamped instance (including the newest, "
+        "which current copies) still holding the entry. Blood "
+        "edits the newest timestamped instance and refreshes "
+        "current from it",
     ("abort then rerun", "node"):
         "same truncated-blob flaw as above, but timing-dependent: "
         "only when the kill lands mid-blob-write. XPASS means the "

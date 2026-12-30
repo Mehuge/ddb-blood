@@ -75,7 +75,7 @@ pub fn matching_instances(instances: Vec<InstanceRef>, set_name: Option<str>, wh
     matching
 }
 
-priv fn options_have_safe_names(options: Options) -> bool {
+pub fn options_have_safe_names(options: Options) -> bool {
     if options.set_name is .Some(set_name) && !is_safe_instance_name(set_name) {
         return false
     }
@@ -499,7 +499,7 @@ pub fn fsck_store(store: Store, verbose: bool) -> u8 needs { std.sys.Fs, std.sys
     0
 }
 
-priv fn scan_blob_files(directory: str, relative_dir: str, mut scanned: Vec<ScannedBlob>) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn scan_blob_files(directory: str, relative_dir: str, mut scanned: Vec<ScannedBlob>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let directory_entries = std.sys.Fs.list(directory)?
     directory_entries.sort_by { left, right => std.text.cmp(left.name, right.name) }
     for directory_entry in directory_entries {

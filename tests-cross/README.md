@@ -44,7 +44,11 @@ filtering, list sets/instances/files, list and verify `--when`
 current across sets, cat (exact, binary, multiple paths, missing
 path, blob with garbage appended after its gzip data), backing up
 a new file identical to a corrupt blob's content heals that blob,
-whole-store fsck (orphaned/missing/damaged),
+whole-store fsck (orphaned/missing/damaged), clean (orphans
+deleted under `--yes`, dry-run deletes nothing, corrupt index
+refused), rm (entries removed from all instances, `--when
+current` edits the newest instance, index mtimes stay at their
+stamps, blobs left for clean),
 modified/added/removed between backups, multiple sets and
 `--when` instances, corrupt blob detection, missing blob detection,
 rerun self-heals missing and truncated blobs, kill-mid-backup then
@@ -90,6 +94,18 @@ match Node and the former XFAIL removed.
   concurrently, so output order is not guaranteed. Blood streams
   in argument order, and errors cleanly on a path not in the
   index where Node crashes.
+- **Node, clean `--dry-run`:** the options are dropped between
+  cmd-clean and the local clean implementation, so `--dry-run`
+  deletes orphans immediately, stray non-blob files included
+  (its `keyFromFile` invents a key for any file name). Blood
+  previews by default, deletes only under `--yes`, and reports
+  non-blob files without touching them. Node's clean also
+  ignores a garbage index line and deletes against a reference
+  set it could not fully read; Blood refuses.
+- **Node, rm `--when current`:** rewrites only the `.current`
+  log, leaving every timestamped instance still holding the
+  entry. Blood edits the newest timestamped instance and
+  refreshes `current` from it.
 - **Node, appended-garbage blob:** cat of a blob with plain text
   appended after its gzip data crashes Node (ReferenceError in
   `lib/fs.js`, no output) instead of reporting CORRUPT, and

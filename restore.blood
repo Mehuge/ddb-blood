@@ -9,13 +9,21 @@ pub struct Index {
     pub stats: Option<IndexStats>
 }
 
-// The parts of the index stats JSON that list prints. The JSON also
-// carries skipped/folders/backedUp; decoding into this struct
-// ignores fields it does not name.
+// The index stats JSON, whole: list prints files/bytes/took, and
+// rm preserves skipped/backedUp/took while recounting the rest.
 @derive(std.Json, Copy)
-pub struct IndexStats {
+pub struct BackedUpStats {
     pub files: u64
     pub bytes: u64
+}
+
+@derive(std.Json, Copy)
+pub struct IndexStats {
+    pub skipped: u64
+    pub folders: u64
+    pub files: u64
+    pub bytes: u64
+    pub backedUp: BackedUpStats
     pub took: u64
 }
 
@@ -139,7 +147,7 @@ pub fn apply_entry_ownership_mode_and_mtime(path: str, entry: Entry, is_director
     }
 }
 
-priv fn set_mode_reporting_failure(path: str, permission_bits: u32) needs { std.sys.Fs, std.sys.Stdio } {
+pub fn set_mode_reporting_failure(path: str, permission_bits: u32) needs { std.sys.Fs, std.sys.Stdio } {
     let opened = try std.sys.Fs.open(path, .Read)
     match move opened {
         .Ok(file) => set_open_file_mode_reporting_failure(path, move file, permission_bits),

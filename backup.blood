@@ -110,6 +110,11 @@ pub fn backup(source_dir: str, destination: str, set_name: str, move filter_rule
     std.sys.write_text(index_path(destination, set_name, "running"), index_text)?
     std.sys.Fs.rename(index_path(destination, set_name, "running"), index_path(destination, set_name, stamp))?
     std.sys.write_text(index_path(destination, set_name, "current"), index_text)?
+    // Index mtimes are their instance timestamp exactly, so ls
+    // by date sorts instances in backup order (and an rm rewrite
+    // later restores the same mtime instead of drifting to now).
+    set_index_mtime_to_stamp(destination, InstanceRef { set_name: set_name.clone(), when: stamp.clone() }, stamp)
+    set_index_mtime_to_stamp(destination, InstanceRef { set_name: set_name.clone(), when: "current" }, stamp)
     std.sys.Stdio.write_out("Backup $set_name complete. ${stats.files} files, ${stats.folders} folders, stored ${stats.stored_files} new blobs, skipped ${stats.skipped}.\n")?
     0
 }

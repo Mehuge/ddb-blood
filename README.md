@@ -1,16 +1,17 @@
-# ddb in Blood — phases 1–5 (read-only half)
+# ddb in Blood — phases 1–5
 
 A rewrite (not a line-by-line port) of [Mehuge/ddb](https://github.com/mehuge/ddb)
 — the original ddb, written in Node.js ("Node ddb" below) — in the
 [Blood](https://github.com/anomalyco/blood) language, binary compatible
 with the **hash-v5** store format. So far it is the sync local core only:
-`backup`, `restore`, `verify`, `list`, `cat`, all streaming
-(phase 2), with incremental reuse of unchanged files (phase 3),
-restore fidelity — mode, mtime, skip-unchanged, `--force`
-(phase 4), ownership recorded and restored on Linux/macOS
-(extra phase) — and read-only inspection: list sets/instances/files,
-cat a file out of a backup, whole-store fsck (phase 5 read-only;
-`clean`/`rm` are still to come).
+`backup`, `restore`, `verify`, `list`, `cat`, `clean`, `rm`, all
+streaming (phase 2), with incremental reuse of unchanged files
+(phase 3), restore fidelity — mode, mtime, skip-unchanged,
+`--force` (phase 4), ownership recorded and restored on
+Linux/macOS (extra phase), read-only inspection — list
+sets/instances/files, cat a file out of a backup, whole-store
+fsck — and the destructive half, `clean`/`rm`, previewing by
+default and deleting only under `--yes` (phase 5).
 No server, no
 auth, no remote.
 
@@ -35,14 +36,15 @@ blood run -- restore /tmp/ddb-dest --output /tmp/ddb-out
 ```
 
 Options: `--set-name NAME`, `--when current|STAMP`
-(restore/verify/list/cat), `--exclude PATTERN` / `--include PATTERN`
-(repeatable, interleaved in argument order; backup, restore and
-list), `--deep-scan`, `--check-hash`, `--force` (restore, below),
-`--verbose` and `--terse` (backup only; `--verbose` also works on
-verify/restore, below). Which set/instance a command acts on when
-the flags are omitted differs by command — see verify below;
-backup, restore and cat default to set `default`, instance
-`current`, and list defaults to every set.
+(restore/verify/list/cat/rm), `--exclude PATTERN` /
+`--include PATTERN` (repeatable, interleaved in argument order;
+backup, restore and list), `--deep-scan`, `--check-hash`,
+`--force` (restore, below), `--dry-run` / `--yes` (clean/rm,
+below), `--verbose` and `--terse` (backup only; `--verbose` also
+works on verify/restore, below). Which set/instance a command
+acts on when the flags are omitted differs by command — see
+verify and rm below; backup, restore and cat default to set
+`default`, instance `current`, and list defaults to every set.
 
 Include/exclude patterns follow Node ddb's `filter.js`: rules are
 evaluated in order, the last matching rule wins, and anything
@@ -147,7 +149,7 @@ blobs no index references as `ORPHANED <hash>.0.<size>`, absent
 ones as `MISSING`, corrupt ones as `DAMAGED`, and ends with Node
 ddb's totals line: `Total N Verified N Orphaned N Damaged N
 Missing N`. Orphaned alone exits 0 (pruning them is `clean`'s
-job, still to come); damaged or missing exits 1, where Node ddb
+job, below); damaged or missing exits 1, where Node ddb
 exits 0. A `running` index refuses the fsck rather than racing a
 backup in progress, as in Node ddb. Files under `files.db` that
 are not well-formed blob paths (leftover temp files) report as
@@ -174,6 +176,68 @@ and starts multiple paths' pipes concurrently so their output
 order is not guaranteed). For a corrupt blob the bytes have
 already streamed past when the hash check fails, so the exit
 code is the signal not to trust them.
+
+`clean DEST` deletes blobs no timestamped index references, and
+`rm DEST PATH...` removes entries from indexes. Both are the
+only destructive operations in the tool, and both **preview by
+default**: they print `WOULD REMOVE ...` lines and a dry-run
+summary, and delete only under `--yes` (`--dry-run` spells the
+preview explicitly, for scripts; `--yes --dry-run` together is
+an error). That default is a deliberate difference from Node
+ddb, whose `clean` deletes immediately — and silently ignores
+`--dry-run`, because the options are dropped between cmd-clean
+and the local clean implementation (verified 2026-12-30: Node
+`clean DEST --dry-run` removed the orphan). There is no
+per-entry prompt mode; the preview is the check and `--yes` is
+the commitment. Both refuse while a `running` index exists,
+rather than pruning against an incomplete reference set or
+racing a backup.
+
+`clean` takes its reference set from every timestamped index
+(`current` is a copy of the newest instance, so it adds
+nothing). A corrupt index refuses the whole clean — guessing at
+references is how live blobs get deleted; Node ddb ignores a
+garbage index line and cleans anyway. Only well-formed orphan
+blobs are deleted, with their now-empty `aa/bb` directories
+pruned; files under `files.db` that are not well-formed blob
+paths (leftover temp files, strays) are reported `KEEP ...`
+and left alone, where Node ddb invents a key for any file name
+and deletes them as orphans. Deleting prints Node ddb's
+`REMOVE <hash>.0.<size>` lines and `Cleaned N orphaned hashes`.
+
+`rm` patterns are the include/exclude language: an exact path
+selects itself, a folder selects itself and its contents,
+`**/*.log` selects logs at any depth; the root entry is never
+removed. Which instances are edited follows the flags: neither
+flag means every timestamped instance of every set (pruning a
+path from history is the usual reason), `--set-name` alone
+every instance of that set, `--when STAMP` alone every set's
+instance at that stamp, `--when current` the newest instance of
+each set, and `--when all` is Node ddb's spelling of no
+`--when`. `current` itself is never edited directly — it is
+refreshed from the newest instance after a rewrite that touched
+it (Node ddb's `rm --when current` edits only the `.current`
+log, leaving the timestamped instance it copies untouched).
+Everything is planned before anything is written: a corrupt
+index, or a pattern matching nothing in any selected instance
+(a likely typo), refuses the whole rm with exit 1. Rewritten
+indexes go to a temporary file renamed over the original, so
+there is no window with no index (Node ddb moves the original
+to `.old` first, leaving exactly that window); the original
+mode is preserved, stats are recalculated from the surviving
+entries (files, bytes and folders; Node ddb leaves folders
+stale), and an index emptied by rm is kept with zero counts
+rather than deleting the instance. `rm` edits indexes only —
+blobs it orphans are left for `clean`, so the two steps preview
+separately.
+
+Index file mtimes are the timestamp in their file name, exactly:
+backup sets the stamped index and `current` to the instance
+stamp, and an rm rewrite (and the `current` refresh) restores
+the same mtime instead of drifting to now, so `ls` by date
+sorts instances in backup order. (Node ddb's rm preserves the
+original mtime via chstat, which is close to but not exactly
+the stamp.)
 
 Restore puts back each file's recorded mode and mtime (atime is set
 to now), as Node ddb's chstat does, and directory mode and mtime
@@ -300,8 +364,7 @@ python3 tests-cross/run_cross_tests.py --blood ./ddb --node "node /path/to/ddb/d
 ## Known gaps vs Node ddb
 
 - Symlinks and special files are skipped (counted), as in Node ddb.
-- No `clean`/`rm` yet (phase 5 destructive half), no server/auth/remote
-  (phase 6), no hash-v3/v4 (never).
+- No server/auth/remote (phase 6), no hash-v3/v4 (never).
 - `current` is a copy of the newest index, not a hard link.
 - Sizes are written in full; Node ddb's `size|0` truncates above 2 GiB in the
   index (a Node ddb bug this rewrite does not reproduce).
@@ -376,27 +439,35 @@ left out then and added later; see the extra phase below.
 Cross-suite after the change: 45 passed, 4 expected failures (known
 Node ddb divergences, now including directory mtimes), 0 failed.
 
-### Phase 5 — `list` / `cat` / verify-all (read-only done 2026-12-29), then `clean` / `rm`
+### Phase 5 — `list` / `cat` / verify-all, then `clean` / `rm` (done 2026-12-29/30)
 
-The read-only half is in: `list` sets/instances/files, `cat` exact
-paths out of a backup, and `verify` covering the whole store
-(fsck) with no flags, one set with `--set-name`, and every set's
-matching instance with `--when` alone — that last row ruled on
-2026-12-29, superseding Node ddb's silently ignoring `--when`
-without a set name. Known divergences from Node ddb here, all
-asserted in the cross-suite: `--when`-alone verify and list cover
-every set (Node fscks / stops after the first set), cat streams
-paths in argument order and errors cleanly on a missing path
-(Node races the pipes and crashes), fsck and verify exit 1 on
-damage (Node exits 0), and a damaged blob is not also counted
-missing. Cross-suite after the change: 52 passed, 7 expected
-failures (known Node ddb divergences), 0 failed.
+The read-only half landed 2026-12-29: `list`
+sets/instances/files, `cat` exact paths out of a backup, and
+`verify` covering the whole store (fsck) with no flags, one set
+with `--set-name`, and every set's matching instance with
+`--when` alone — that last row ruled on 2026-12-29, superseding
+Node ddb's silently ignoring `--when` without a set name.
+Cross-suite after that change: 52 passed, 7 expected failures
+(known Node ddb divergences), 0 failed.
 
-Still to come, as a separate decision: the only destructive
-operations in the tool, `clean` (prune blobs no index references)
-and `rm` (remove entries from an index, then prune
-newly-unreferenced blobs). Both dry-run by default, and only once
-the fsck reference scan they depend on has mileage.
+The destructive half landed 2026-12-30, on the approved scope:
+`clean` and `rm` both preview by default and delete only under
+`--yes`, refuse while a backup is running, and `rm` rewrites
+indexes atomically with recalculated stats and refreshes
+`current` from the newest instance instead of editing it
+separately; index mtimes are corrected to the filename
+timestamp so `ls` by date sorts properly. Scoping it against
+Node ddb found that Node's `clean --dry-run` still deletes (the
+options are dropped on the way through) and deletes stray
+non-blob files as invented-key orphans, that its `rm --when
+current` edits only the `.current` log, and that its clean
+ignores a garbage index line — all verified live and asserted
+as known divergences in the cross-suite, alongside the
+read-only ones: `--when`-alone verify and list cover every set
+(Node fscks / stops after the first set), cat streams paths in
+argument order and errors cleanly on a missing path (Node races
+the pipes and crashes), fsck and verify exit 1 on damage (Node
+exits 0), and a damaged blob is not also counted missing.
 
 ### Extra phase — ownership (done 2026-12-30)
 
@@ -434,6 +505,7 @@ field (kept only for backward compatibility, always `0`).
 - `backup.blood` — tree walk, index writing
 - `restore.blood` — restore
 - `inspect.blood` — list, cat, verify and whole-store fsck
+- `prune.blood` — clean and rm (the destructive commands)
 - `store.blood` — hash-v5 blob paths, config, streaming hash/gzip blob IO
 - `index.blood` — V2 index entry format/parse
 - `filter.blood` — include/exclude glob rules

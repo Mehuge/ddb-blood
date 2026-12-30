@@ -1,0 +1,613 @@
+namespace ddb_blood
+
+// The destructive commands: clean (delete blobs no index
+// references) and rm (remove entries from indexes). Both preview
+// by default and only delete under --yes; --dry-run is accepted
+// as an explicit spelling of the preview, for scripts written
+// against Node ddb. That default is the deliberate difference
+// from Node ddb, whose clean deletes immediately -- and silently
+// ignores --dry-run, because cmd-clean passes the options to
+// BackupTarget.clean(), which drops them, and local clean()
+// takes no arguments at all (verified 2026-12-30: Node
+// `clean DEST --dry-run` removed the orphan and a stray file).
+// rm only edits indexes; blobs it orphan are clean's to delete,
+// so the two steps can be previewed separately. There is no
+// per-entry prompt mode: the preview is the check, --yes is the
+// commitment.
+
+// Refuse to prune while any backup is running, as fsck does: a
+// running index is not a complete reference set, and rewriting an
+// index under a backup that is about to rename its running index
+// over current would race it. Returns true when pruning may go
+// ahead.
+priv fn no_backup_running(instances: Vec<InstanceRef>) -> bool needs { std.sys.Stdio } {
+    for instance in instances {
+        if instance.when == "running" {
+            std.sys.Stdio.eprintln("error: a backup is running (${instance.set_name}.running exists); not pruning a store mid-backup")
+            return false
+        }
+    }
+    true
+}
+
+// Every blob key referenced by a timestamped index. current is
+// ignored (it is a copy of the newest instance, so its references
+// are already counted), and a corrupt index fails the whole read:
+// guessing at references is how clean would delete live blobs.
+pub fn referenced_blob_keys(destination: str, instances: Vec<InstanceRef>) -> Map<str, bool> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let referenced: Map<str, bool> = Map.new()
+    for instance in instances {
+        if !is_instance_stamp(instance.when) {
+            continue
+        }
+        let index = read_index(destination, instance.set_name, instance.when)?
+        for entry in index.entries {
+            if entry.kind == "F" {
+                referenced.insert(blob_key(entry.hash, entry.variant, entry.size), true)
+            }
+        }
+    }
+    referenced
+}
+
+// What clean does with one scanned file under files.db.
+@derive(Copy)
+pub enum CleanAction {
+    // Referenced by some index: keep, say nothing.
+    KeepReferenced,
+    // A well-formed blob no index references: delete under --yes.
+    RemoveOrphan,
+    // Not a well-formed blob path (a leftover temp file, a stray):
+    // report it and leave it alone, however unreferenced it is.
+    // Node ddb deletes these too -- its keyFromFile invents a key
+    // for any file name, so a stray.txt becomes "stray.0.txt" and
+    // is removed as an orphan (verified 2026-12-30).
+    KeepUnrecognised,
+}
+
+pub fn clean_action(blob: ScannedBlob, referenced: Map<str, bool>) -> CleanAction {
+    if !blob.well_formed {
+        return .KeepUnrecognised
+    }
+    if referenced.lookup(blob.key).is_some() {
+        return .KeepReferenced
+    }
+    .RemoveOrphan
+}
+
+pub fn clean_store(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if options.yes && options.dry_run {
+        std.sys.Stdio.eprintln("error: --yes and --dry-run contradict each other")
+        return 2
+    }
+    let .Some(store) = require_store(options.destination, false)? else { return 1 }
+    let instances = list_instances(store.destination)?
+    if !no_backup_running(instances) {
+        return 1
+    }
+    let referenced = referenced_blob_keys(store.destination, instances)?
+    let scanned: Vec<ScannedBlob> = []
+    scan_blob_files("${store.destination}/files.db", "", mut scanned)?
+    let orphan_count: u64 = 0
+    let unrecognised_count: u64 = 0
+    for blob in scanned {
+        match clean_action(blob, referenced) {
+            .KeepReferenced => (),
+            .KeepUnrecognised => {
+                std.sys.Stdio.write_out("KEEP ${blob.key} (not a well-formed blob; left alone)\n")?
+                unrecognised_count += 1
+            },
+            .RemoveOrphan => {
+                orphan_count += 1
+                if options.yes {
+                    std.sys.Stdio.write_out("REMOVE ${blob.key}\n")?
+                    remove_blob_and_empty_directories(store.destination, blob)?
+                }
+                if !options.yes {
+                    std.sys.Stdio.write_out("WOULD REMOVE ${blob.key}\n")?
+                }
+            },
+        }
+    }
+    if unrecognised_count > 0 {
+        std.sys.Stdio.write_out("$unrecognised_count unrecognised file(s) left alone.\n")?
+    }
+    if options.yes {
+        std.sys.Stdio.write_out("Cleaned $orphan_count orphaned hashes\n")?
+        return 0
+    }
+    std.sys.Stdio.write_out("Dry run: $orphan_count orphaned hashes would be removed. Re-run with --yes to delete.\n")?
+    0
+}
+
+// Delete one orphan blob, then prune its aa/bb directories if
+// they are now empty, as Node ddb's _removeEntry does. A
+// directory that still holds something is left; that is the
+// normal case, not an error.
+priv fn remove_blob_and_empty_directories(destination: str, blob: ScannedBlob) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove(blob_path(destination, blob.hash, blob.size))?
+    remove_directory_if_empty("${destination}/files.db/${blob.hash[0..2]}/${blob.hash[2..4]}")
+    remove_directory_if_empty("${destination}/files.db/${blob.hash[0..2]}")
+}
+
+priv fn remove_directory_if_empty(directory: str) needs { std.sys.Fs } {
+    let entries = try std.sys.Fs.list(directory)
+    if entries is .Ok(listed) && listed.is_empty() {
+        let removed = try std.sys.Fs.remove(directory)
+        let _ = removed
+    }
+}
+
+// --------------------------------------------------------------- rm
+
+// Which timestamped instances an rm invocation edits:
+//   neither flag        every instance of every set
+//   --set-name only     every instance of that set
+//   --when STAMP only   every set's instance at that stamp
+//   --when current      the newest instance of each set (current
+//                       is a copy of it; editing the copy alone,
+//                       as Node ddb does, is undone by the next
+//                       backup and leaves history untouched)
+//   --when all          Node ddb's spelling of no --when
+// current and running indexes themselves are never edited
+// directly; current is refreshed from the newest instance after.
+pub fn rm_instances(instances: Vec<InstanceRef>, set_name: Option<str>, when: Option<str>) -> Vec<InstanceRef> {
+    let selected: Vec<InstanceRef> = []
+    for instance in instances {
+        if !is_instance_stamp(instance.when) {
+            continue
+        }
+        if set_name is .Some(wanted_set) && instance.set_name != wanted_set {
+            continue
+        }
+        if when is .Some(wanted_when) && wanted_when != "all" && wanted_when != "current" && instance.when != wanted_when {
+            continue
+        }
+        selected.push(InstanceRef { set_name: instance.set_name.clone(), when: instance.when.clone() })
+    }
+    if when is .Some(wanted_when) && wanted_when == "current" {
+        return newest_instance_per_set(selected)
+    }
+    selected
+}
+
+priv fn newest_instance_per_set(instances: Vec<InstanceRef>) -> Vec<InstanceRef> {
+    let newest: Vec<InstanceRef> = []
+    for instance in instances {
+        let replaced = false
+        for index in 0..newest.len() {
+            if newest[index].set_name == instance.set_name {
+                if instance.when > newest[index].when {
+                    newest[index] = InstanceRef { set_name: instance.set_name.clone(), when: instance.when.clone() }
+                }
+                replaced = true
+            }
+        }
+        if !replaced {
+            newest.push(InstanceRef { set_name: instance.set_name.clone(), when: instance.when.clone() })
+        }
+    }
+    newest
+}
+
+// The newest timestamped instance of one set, if it has any.
+pub fn newest_instance(instances: Vec<InstanceRef>, set_name: str) -> Option<InstanceRef> {
+    let newest: Option<InstanceRef> = .None
+    for instance in instances {
+        if instance.set_name != set_name || !is_instance_stamp(instance.when) {
+            continue
+        }
+        if newest is .Some(current_newest) && current_newest.when >= instance.when {
+            continue
+        }
+        newest = .Some(InstanceRef { set_name: instance.set_name.clone(), when: instance.when.clone() })
+    }
+    newest
+}
+
+// Does an rm path pattern select this entry? Patterns are the
+// include/exclude language (anchored at the root, * within a
+// component, ** across), so an exact path selects itself, a
+// folder selects itself and its contents, and **/*.log selects
+// logs at any depth. The root entry (empty path) is never
+// selected: an index without its root is not a backup of
+// anything.
+pub fn rm_pattern_matches(pattern: str, entry: Entry) -> bool {
+    if entry.path.is_empty() {
+        return false
+    }
+    path_is_ignored(entry.path, entry.kind == "D", [exclude_rule(pattern)])
+}
+
+// The entries of an index that survive removing every entry any
+// pattern selects, and how many were removed.
+pub fn entries_after_rm(entries: Vec<Entry>, patterns: Vec<str>) -> (Vec<Entry>, u64) {
+    let kept: Vec<Entry> = []
+    let removed_count: u64 = 0
+    for entry in entries {
+        let selected = false
+        for pattern in patterns {
+            if rm_pattern_matches(pattern, entry) {
+                selected = true
+            }
+        }
+        if selected {
+            removed_count += 1
+            continue
+        }
+        kept.push(entry.clone())
+    }
+    (kept, removed_count)
+}
+
+// Index stats after an rm: files, bytes and folders recounted
+// from the surviving entries (Node ddb recounts files and bytes
+// but leaves folders stale; recounting all three is the
+// consistent reading). skipped, backedUp and took describe the
+// original backup run and are preserved; an index with no stats
+// line gets zeroes for those.
+pub fn stats_after_rm(entries: Vec<Entry>, original: Option<IndexStats>) -> IndexStats {
+    let file_count: u64 = 0
+    let byte_count: u64 = 0
+    let folder_count: u64 = 0
+    for entry in entries {
+        if entry.kind == "F" {
+            file_count += 1
+            byte_count += entry.size
+        }
+        if entry.kind == "D" {
+            folder_count += 1
+        }
+    }
+    let skipped: u64 = 0
+    let backed_up_files: u64 = 0
+    let backed_up_bytes: u64 = 0
+    let took: u64 = 0
+    if original is .Some(stats) {
+        skipped = stats.skipped
+        backed_up_files = stats.backedUp.files
+        backed_up_bytes = stats.backedUp.bytes
+        took = stats.took
+    }
+    IndexStats {
+        skipped: skipped,
+        folders: folder_count,
+        files: file_count,
+        bytes: byte_count,
+        backedUp: BackedUpStats { files: backed_up_files, bytes: backed_up_bytes },
+        took: took,
+    }
+}
+
+pub fn index_stats_json(stats: IndexStats) -> str {
+    "{\"skipped\":${stats.skipped},\"folders\":${stats.folders},\"files\":${stats.files},\"bytes\":${stats.bytes},\"backedUp\":{\"files\":${stats.backedUp.files},\"bytes\":${stats.backedUp.bytes}},\"took\":${stats.took}}"
+}
+
+// The full text of a rewritten index, in the same shape backup
+// writes: header, SOURCE (when the original recorded one),
+// entries, STATUS with recalculated stats. An index emptied by
+// rm is kept, with zero counts, rather than deleting the
+// instance: the backup happened, it just holds nothing now, and
+// deleting history is a bigger step than removing entries.
+pub fn rewritten_index_text(index: Index, kept_entries: Vec<Entry>) -> str {
+    let index_text = "V2 type mode ctime mtime - size hash variant path\n"
+    if !index.source_root.is_empty() {
+        index_text.push("SOURCE ${index.source_root}\n")
+    }
+    for entry in kept_entries {
+        append_entry(mut index_text, entry)
+    }
+    index_text.push("V2 STATUS OK ${index_stats_json(stats_after_rm(kept_entries, index.stats))}\n")
+    index_text
+}
+
+// The moment an instance stamp names, for setting an index
+// file's mtime to its own timestamp.
+pub fn instance_stamp_timestamp(stamp: str) -> std.time.Timestamp fails { std.Malformed } {
+    std.time.parse_rfc3339(instance_stamp_to_iso(stamp))?
+}
+
+// Write an index file atomically (temporary file in backups/,
+// renamed over the original, so there is no window with no
+// index -- Node ddb moves the original to .old first, leaving
+// exactly that window) and set its mtime to the timestamp in
+// its file name, so ls by date sorts instances in backup order
+// even after an rm rewrite. The temporary name starts with a
+// dot, so instance listing ignores it if a crash leaves it
+// behind. Mode is preserved from the file being replaced, as
+// Node ddb's chstat does; atime is set with mtime so the file
+// looks untouched since its backup.
+pub fn write_index_with_stamp_mtime(destination: str, instance: InstanceRef, stamp_for_mtime: str, index_text: str, unique_suffix: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let path = index_path(destination, instance.set_name, instance.when)
+    let temporary_path = "${destination}/backups/.${instance.set_name}.${instance.when}.ddb-partial-$unique_suffix"
+    let original_mode: Option<u32> = .None
+    let original_stat = try std.sys.Fs.stat(path)
+    if original_stat is .Ok(stat) && stat.mode != 0 {
+        original_mode = .Some((stat.mode).to_u32() & 0o7777)
+    }
+    std.sys.write_text(temporary_path, index_text)?
+    std.sys.Fs.rename(temporary_path, path)?
+    if original_mode is .Some(mode) {
+        set_mode_reporting_failure(path, mode)
+    }
+    set_index_mtime_to_stamp(destination, instance, stamp_for_mtime)
+}
+
+// Set an index file's atime and mtime to an instance stamp,
+// best-effort: the index content is what matters, the mtime is
+// for ls-by-date ordering. Used by backup (stamped index and
+// current) and by rm's index rewrite.
+pub fn set_index_mtime_to_stamp(destination: str, instance: InstanceRef, stamp: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let path = index_path(destination, instance.set_name, instance.when)
+    let stamp_time = try instance_stamp_timestamp(stamp)
+    if stamp_time is .Err(_) {
+        std.sys.Stdio.eprintln("error: could not set times on $path")
+        return
+    }
+    let .Ok(time_value) = stamp_time else { return }
+    let times_set = try std.sys.Fs.set_times(path, .At { value: time_value }, .At { value: time_value })
+    if times_set is .Err(_) {
+        std.sys.Stdio.eprintln("error: could not set times on $path")
+    }
+}
+
+pub fn rm_entries(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if options.yes && options.dry_run {
+        std.sys.Stdio.eprintln("error: --yes and --dry-run contradict each other")
+        return 2
+    }
+    if !options_have_safe_names(options) {
+        std.sys.Stdio.eprintln("error: unsafe set name or instance stamp")
+        return 2
+    }
+    let .Some(store) = require_store(options.destination, false)? else { return 1 }
+    let instances = list_instances(store.destination)?
+    if !no_backup_running(instances) {
+        return 1
+    }
+    let selected = rm_instances(instances, options.set_name, options.when)
+    if selected.is_empty() {
+        std.sys.Stdio.eprintln("error: no backup instance matches in ${options.destination}")
+        return 1
+    }
+    // Plan first, write after: every selected index is read and
+    // every pattern checked against the whole selection before
+    // anything is rewritten, so a corrupt index or a pattern
+    // that matches nothing anywhere (a likely typo) refuses the
+    // whole rm instead of half-applying it.
+    let plans: Vec<RmPlan> = []
+    let pattern_matched: Vec<bool> = []
+    for _pattern in options.paths {
+        pattern_matched.push(false)
+    }
+    let total_removed: u64 = 0
+    for instance in selected {
+        let index = read_index(store.destination, instance.set_name, instance.when)?
+        for entry in index.entries {
+            for pattern_index in 0..options.paths.len() {
+                if rm_pattern_matches(options.paths[pattern_index], entry) {
+                    pattern_matched[pattern_index] = true
+                }
+            }
+        }
+        let (kept_entries, removed_count) = entries_after_rm(index.entries, options.paths)
+        total_removed += removed_count
+        plans.push(RmPlan {
+            instance: InstanceRef { set_name: instance.set_name.clone(), when: instance.when.clone() },
+            index: index,
+            kept_entries: kept_entries,
+            removed_count: removed_count,
+        })
+    }
+    let unmatched: Vec<str> = []
+    for pattern_index in 0..options.paths.len() {
+        if !pattern_matched[pattern_index] {
+            unmatched.push(options.paths[pattern_index].clone())
+        }
+    }
+    if !unmatched.is_empty() {
+        for pattern in unmatched {
+            std.sys.Stdio.eprintln("error: $pattern matches nothing in the selected backups")
+        }
+        return 1
+    }
+    for plan in plans {
+        for entry in plan.index.entries {
+            let selected_entry = false
+            for pattern in options.paths {
+                if rm_pattern_matches(pattern, entry) {
+                    selected_entry = true
+                }
+            }
+            if !selected_entry {
+                continue
+            }
+            if options.yes {
+                std.sys.Stdio.write_out("REMOVE ${plan.instance.set_name}.${plan.instance.when} ${entry.hash}.${entry.variant}.${entry.size} ${entry.path}\n")?
+            }
+            if !options.yes {
+                std.sys.Stdio.write_out("WOULD REMOVE ${plan.instance.set_name}.${plan.instance.when} ${entry.hash}.${entry.variant}.${entry.size} ${entry.path}\n")?
+            }
+        }
+    }
+    if !options.yes {
+        std.sys.Stdio.write_out("Dry run: $total_removed entries would be removed from ${selected.len()} instances. Re-run with --yes to remove. Blobs are left for clean.\n")?
+        return 0
+    }
+    let unique_suffix = "${instance_stamp(std.sys.Clock.wall())}-${std.sys.Clock.now()}"
+    let rewritten_sets: Vec<str> = []
+    for plan in plans {
+        if plan.removed_count == 0 {
+            continue
+        }
+        write_index_with_stamp_mtime(store.destination, plan.instance, plan.instance.when, rewritten_index_text(plan.index, plan.kept_entries), unique_suffix)?
+        let already_listed = false
+        for set_name in rewritten_sets {
+            if set_name == plan.instance.set_name {
+                already_listed = true
+            }
+        }
+        if !already_listed {
+            rewritten_sets.push(plan.instance.set_name.clone())
+        }
+    }
+    // Refresh current for each rewritten set whose newest
+    // instance was among those rewritten: current is a copy of
+    // that instance, with its mtime.
+    for set_name in rewritten_sets {
+        let .Some(newest) = newest_instance(instances, set_name) else { continue }
+        let newest_was_rewritten = false
+        for plan in plans {
+            if plan.removed_count > 0 && plan.instance.set_name == set_name && plan.instance.when == newest.when {
+                newest_was_rewritten = true
+            }
+        }
+        if !newest_was_rewritten {
+            continue
+        }
+        let newest_text = std.sys.Fs.read_text(index_path(store.destination, set_name, newest.when))?
+        write_index_with_stamp_mtime(store.destination, InstanceRef { set_name: set_name.clone(), when: "current" }, newest.when, newest_text, unique_suffix)?
+    }
+    std.sys.Stdio.write_out("Removed $total_removed entries from ${selected.len()} instances. Blobs are left for clean.\n")?
+    0
+}
+
+// One selected instance and what rm would do to it, planned
+// before anything is written.
+pub struct RmPlan {
+    pub instance: InstanceRef
+    pub index: Index
+    pub kept_entries: Vec<Entry>
+    pub removed_count: u64
+}
+
+// --------------------------------------------------------------- tests
+
+test "clean action selection" {
+    let referenced: Map<str, bool> = Map.new()
+    let kept_hash = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899"
+    referenced.insert(blob_key(kept_hash, 0, 42), true)
+    let referenced_blob = scanned_blob("aa/bb/ccddeeff00112233445566778899aabbccddeeff00112233445566778899.42")
+    assert clean_action(referenced_blob, referenced) is .KeepReferenced
+    let orphan_blob = scanned_blob("ff/ff/ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff.4")
+    assert clean_action(orphan_blob, referenced) is .RemoveOrphan
+    // Same hash, different size: a different blob, still orphaned.
+    let wrong_size_blob = scanned_blob("aa/bb/ccddeeff00112233445566778899aabbccddeeff00112233445566778899.43")
+    assert clean_action(wrong_size_blob, referenced) is .RemoveOrphan
+    assert clean_action(scanned_blob("stray.txt"), referenced) is .KeepUnrecognised
+    assert clean_action(scanned_blob("aa/bb/ccddeeff.42.ddb-partial-123"), referenced) is .KeepUnrecognised
+}
+
+test "rm instance selection" {
+    let instances: Vec<InstanceRef> = [
+        InstanceRef { set_name: "alpha", when: "20261229T120000000Z" },
+        InstanceRef { set_name: "alpha", when: "20261230T120000000Z" },
+        InstanceRef { set_name: "alpha", when: "current" },
+        InstanceRef { set_name: "beta", when: "20261230T120000000Z" },
+        InstanceRef { set_name: "beta", when: "current" },
+        InstanceRef { set_name: "beta", when: "running" },
+    ]
+    // Neither flag: every timestamped instance, never current/running.
+    assert rm_instances(instances, .None, .None).len() == 3
+    assert rm_instances(instances, .None, .Some("all")).len() == 3
+    // Set only: every instance of that set.
+    assert rm_instances(instances, .Some("alpha"), .None).len() == 2
+    // When alone: every set at that stamp.
+    let at_stamp = rm_instances(instances, .None, .Some("20261230T120000000Z"))
+    assert at_stamp.len() == 2
+    // current: newest instance of each set.
+    let current = rm_instances(instances, .None, .Some("current"))
+    assert current.len() == 2
+    assert current[0].set_name == "alpha"
+    assert current[0].when == "20261230T120000000Z"
+    assert current[1].set_name == "beta"
+    // Both flags: exactly one.
+    assert rm_instances(instances, .Some("alpha"), .Some("20261229T120000000Z")).len() == 1
+    assert rm_instances(instances, .Some("gamma"), .None).is_empty()
+    let .Some(newest_alpha) = newest_instance(instances, "alpha") else { assert false }
+    assert newest_alpha.when == "20261230T120000000Z"
+    assert newest_instance(instances, "gamma").is_none()
+}
+
+priv fn rm_test_entry(kind: str, path: str, size: u64) -> Entry {
+    Entry {
+        kind: kind.clone(),
+        mode: "100644",
+        ctime: "2026-12-27T10:00:00.000Z",
+        mtime: "2026-12-27T10:00:00.000Z",
+        size: size,
+        hash: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        variant: 0,
+        path: path.clone(),
+    }
+}
+
+test "rm pattern matching" {
+    assert rm_pattern_matches("sub/nested.txt", rm_test_entry("F", "sub/nested.txt", 7))
+    assert !rm_pattern_matches("sub/nested.txt", rm_test_entry("F", "sub/other.txt", 7))
+    // A folder selects itself and its contents.
+    assert rm_pattern_matches("sub", rm_test_entry("D", "sub", 0))
+    assert rm_pattern_matches("sub", rm_test_entry("F", "sub/deep/x.txt", 7))
+    assert !rm_pattern_matches("sub", rm_test_entry("F", "subtle.txt", 7))
+    // Globs work as in include/exclude.
+    assert rm_pattern_matches("**/*.log", rm_test_entry("F", "a/b/c.log", 7))
+    assert !rm_pattern_matches("*.log", rm_test_entry("F", "a/c.log", 7))
+    assert rm_pattern_matches("sub/**", rm_test_entry("F", "sub/x.txt", 7))
+    assert !rm_pattern_matches("sub/**", rm_test_entry("D", "sub", 0))
+    // The root entry is never removed, even by **.
+    assert !rm_pattern_matches("**", rm_test_entry("D", "", 0))
+}
+
+test "rm entries and stats recalculation" {
+    let entries: Vec<Entry> = [
+        rm_test_entry("D", "", 0),
+        rm_test_entry("F", "a.txt", 5),
+        rm_test_entry("D", "sub", 0),
+        rm_test_entry("F", "sub/nested.txt", 7),
+        rm_test_entry("F", "sub/other.log", 3),
+    ]
+    let (kept, removed) = entries_after_rm(entries, ["sub/nested.txt", "**/*.log"])
+    assert removed == 2
+    assert kept.len() == 3
+    assert kept[1].path == "a.txt"
+    let original = IndexStats {
+        skipped: 1,
+        folders: 99,
+        files: 99,
+        bytes: 99,
+        backedUp: BackedUpStats { files: 3, bytes: 15 },
+        took: 250,
+    }
+    let stats = stats_after_rm(kept, .Some(original))
+    assert stats.files == 1
+    assert stats.bytes == 5
+    // Folders recounted too, where Node leaves the stale count.
+    assert stats.folders == 2
+    assert stats.skipped == 1
+    assert stats.backedUp.files == 3
+    assert stats.backedUp.bytes == 15
+    assert stats.took == 250
+    assert index_stats_json(stats) == "{\"skipped\":1,\"folders\":2,\"files\":1,\"bytes\":5,\"backedUp\":{\"files\":3,\"bytes\":15},\"took\":250}"
+    let no_original = stats_after_rm(kept, .None)
+    assert no_original.skipped == 0
+    assert no_original.took == 0
+    assert no_original.files == 1
+}
+
+test "rewritten index text" {
+    let index = Index {
+        source_root: "/home/user/Documents",
+        entries: [rm_test_entry("F", "a.txt", 5)],
+        stats: .None,
+    }
+    let text = rewritten_index_text(index, index.entries)
+    assert text.starts_with("V2 type mode ctime mtime - size hash variant path\nSOURCE /home/user/Documents\n")
+    assert text.contains("\"a.txt\"\n")
+    assert text.ends_with("V2 STATUS OK {\"skipped\":0,\"folders\":0,\"files\":1,\"bytes\":5,\"backedUp\":{\"files\":0,\"bytes\":0},\"took\":0}\n")
+}
+
+test "instance stamp timestamp roundtrip" {
+    let stamp_time = instance_stamp_timestamp("20261230T112521178Z")?
+    assert iso_millis(stamp_time) == "2026-12-30T11:25:21.178Z"
+    assert instance_stamp(stamp_time) == "20261230T112521178Z"
+}
