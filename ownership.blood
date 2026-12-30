@@ -1,0 +1,181 @@
+namespace ddb_blood
+
+// The one libc call std does not bind for us. chown(2) is
+// int chown(const char *path, uid_t owner, gid_t group); uid_t and
+// gid_t are 32-bit on Linux and macOS. A negative result fails with
+// errno, as with std's own extern services. There is no chown on
+// Windows, so the declaration is target-gated and every call site
+// is behind ownership_applies, which the compiler folds per target
+// before checking reachability.
+pub extern service OwnershipSys {
+    @target(os = "linux", os = "macos") fn chown(path: std.ffi.CStr, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "chown";
+}
+
+// A file's owner as the index records it: decimal uid/gid text, or
+// both empty where ownership is not recorded (Windows, as in Node
+// ddb, and indexes written before ownership was recorded).
+pub struct Owner {
+    pub uid: str
+    pub gid: str
+}
+
+pub fn no_owner() -> Owner {
+    Owner { uid: "", gid: "" }
+}
+
+// Ownership is recorded and restored on Linux and macOS only.
+// Windows has no uid/gid to record, so entries written there keep
+// the empty "::mode" form and restore skips ownership entirely.
+pub fn ownership_applies(operating_system: std.os.Os) -> bool {
+    operating_system is .Linux || operating_system is .MacOs
+}
+
+// The owner to record for a source path. std.sys.Stat does not
+// expose uid/gid, but std binds lstat itself and ships
+// stat_uid/stat_gid readers for the raw buffer, so this needs no
+// hand-rolled stat layout. lstat rather than stat, as Node ddb's
+// stats come from lstat: the entry describes the path itself.
+pub fn recorded_owner(path: str) -> Owner needs { std.sys.FsSys } fails { std.os.Errno } {
+    if !ownership_applies(std.os.target()) {
+        return no_owner()
+    }
+    let raw_stat = std.sys.CStat { words: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+    let _ = std.sys.FsSys.lstat(path, mut raw_stat)?
+    Owner { uid: "${std.sys.stat_uid(raw_stat)}", gid: "${std.sys.stat_gid(raw_stat)}" }
+}
+
+// The numeric owner an index entry asks for. .None when the entry
+// records no owner (empty uid or gid), which restore skips
+// silently; parse_entry rejects non-numeric owners, so a recorded
+// pair always parses.
+pub fn entry_owner_ids(entry: Entry) -> Option<(u32, u32)> {
+    let .Some(uid) = parse_owner_id(entry.uid) else { return .None }
+    let .Some(gid) = parse_owner_id(entry.gid) else { return .None }
+    .Some((uid, gid))
+}
+
+pub fn parse_owner_id(text: str) -> Option<u32> {
+    if !is_owner_id(text) || text.is_empty() {
+        return .None
+    }
+    let .Some(value) = parse_count(text) else { return .None }
+    .Some(value.to_u32())
+}
+
+// An owner id in the index is empty (not recorded) or decimal
+// digits fitting a 32-bit uid/gid. Anything else is a corrupt
+// index, rejected by parse_entry rather than handed to chown.
+pub fn is_owner_id(text: str) -> bool {
+    if text.is_empty() {
+        return true
+    }
+    if text.len() > 10 {
+        return false
+    }
+    for character_index in 0..text.len() {
+        let character = text[character_index..character_index + 1]
+        if !"0123456789".contains(character) {
+            return false
+        }
+    }
+    let .Some(value) = parse_count(text) else { return false }
+    value <= 4294967295
+}
+
+// Whether chown has anything to do: the recorded owner differs
+// from who owns the target now. Skipping the already-correct case
+// keeps an ordinary same-user restore from calling chown at all,
+// so it cannot fail noisily on files the user already owns.
+pub fn chown_needed(recorded_uid: u32, recorded_gid: u32, current_owner: Owner) -> bool {
+    current_owner.uid != "$recorded_uid" || current_owner.gid != "$recorded_gid"
+}
+
+// Put a restored file or directory's ownership back, best-effort
+// in the same sense as mode and times: chown only succeeds as root
+// or within limits for your own files, so a failure is reported on
+// stderr and the restore carries on with the content in place.
+// Called before mode is set, because chown clears setuid/setgid
+// bits and would undo a mode applied first. Entries with no
+// recorded owner, and every entry on Windows, are skipped silently.
+pub fn apply_entry_ownership(path: str, entry: Entry) needs { std.sys.FsSys, OwnershipSys, std.sys.Stdio } {
+    if !ownership_applies(std.os.target()) {
+        return
+    }
+    let .Some((recorded_uid, recorded_gid)) = entry_owner_ids(entry) else { return }
+    let current_owner = try recorded_owner(path)
+    if current_owner is .Ok(owner) && !chown_needed(recorded_uid, recorded_gid, owner) {
+        return
+    }
+    let chown_result: Option<i32> = try {
+        provide { std.mem.Arena } {
+            OwnershipSys.chown(std.ffi.CStr.from_str(path)?, recorded_uid, recorded_gid)?
+        }
+    }
+    if chown_result.is_none() {
+        std.sys.Stdio.eprintln("error: could not set ownership on $path")
+    }
+}
+
+test "ownership applies" {
+    assert ownership_applies(.Linux)
+    assert ownership_applies(.MacOs)
+    assert !ownership_applies(.Windows)
+    assert !ownership_applies(.Wasm)
+}
+
+test "entry owner ids" {
+    let recorded_entry = Entry {
+        kind: "F",
+        uid: "501",
+        gid: "20",
+        mode: "100644",
+        ctime: "2026-12-27T10:00:00.000Z",
+        mtime: "2026-12-27T10:00:00.000Z",
+        size: 5,
+        hash: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        variant: 0,
+        path: "x.txt",
+    }
+    let .Some((uid, gid)) = entry_owner_ids(recorded_entry) else { assert false }
+    assert uid == 501
+    assert gid == 20
+    // No recorded owner: nothing for restore to do.
+    let unrecorded_entry = Entry {
+        kind: "F",
+        mode: "100644",
+        ctime: "2026-12-27T10:00:00.000Z",
+        mtime: "2026-12-27T10:00:00.000Z",
+        size: 5,
+        hash: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        variant: 0,
+        path: "x.txt",
+    }
+    assert entry_owner_ids(unrecorded_entry).is_none()
+    // Half-recorded is not an owner either.
+    let half_recorded_entry = Entry {
+        kind: "F",
+        uid: "501",
+        mode: "100644",
+        ctime: "2026-12-27T10:00:00.000Z",
+        mtime: "2026-12-27T10:00:00.000Z",
+        size: 5,
+        hash: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        variant: 0,
+        path: "x.txt",
+    }
+    assert entry_owner_ids(half_recorded_entry).is_none()
+    assert is_owner_id("")
+    assert is_owner_id("0")
+    assert is_owner_id("4294967295")
+    assert !is_owner_id("4294967296")
+    assert !is_owner_id("-1")
+    assert !is_owner_id("root")
+    assert !is_owner_id("501 ")
+}
+
+test "chown needed" {
+    assert !chown_needed(501, 20, Owner { uid: "501", gid: "20" })
+    assert chown_needed(501, 20, Owner { uid: "502", gid: "20" })
+    assert chown_needed(501, 20, Owner { uid: "501", gid: "21" })
+    assert chown_needed(501, 20, no_owner())
+}

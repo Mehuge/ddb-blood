@@ -124,8 +124,12 @@ def read_index_entries(destination, set_name="default", when="current"):
         fields = line.split(" ", 8)
         check(len(fields) == 9, "unparseable index line: %r" % line)
         kind, owner_mode, ctime, mtime, dash, size, hash_hex, variant, quoted = fields
+        uid, gid, mode = owner_mode.split(":")
         entries.append({
             "kind": kind,
+            "uid": uid,
+            "gid": gid,
+            "mode": mode,
             "size": int(size),
             "hash": hash_hex,
             "variant": int(variant),
@@ -833,6 +837,101 @@ def case_restore_mode_and_mtime(context, impl):
                          "restored tool.sh (%s)" % impl.name)
 
 
+def case_ownership_recorded_and_restored(context, impl):
+    """Backup records uid/gid in the index (empty on Windows, as
+    Node ddb writes them there), list shows them, and restore puts
+    ownership back -- including fixing group drift on a file that
+    is otherwise unchanged, when another group is available to
+    drift to. Same-user ownership, so chown succeeds unprivileged
+    on both implementations."""
+    case_dir = context.fresh_dir("ownership-" + impl.name)
+    source = case_dir / "source"
+    write_file(source / "a.txt", "alpha\n")
+    write_file(source / "sub" / "b.txt", "beta\n")
+    destination = case_dir / "destination"
+    impl.backup(destination, source)
+
+    entries = {entry["path"]: entry
+               for entry in read_index_entries(destination)}
+    for relative in ("a.txt", "sub/b.txt", "sub", ""):
+        entry = entries[relative]
+        source_path = source / relative if relative else source
+        if os.name == "nt":
+            check(entry["uid"] == "" and entry["gid"] == "",
+                  "index owner for %r (%s) is %s:%s, expected empty "
+                  "on Windows" % (relative, impl.name,
+                                  entry["uid"], entry["gid"]))
+        else:
+            source_stat = source_path.stat()
+            check(entry["uid"] == str(source_stat.st_uid)
+                  and entry["gid"] == str(source_stat.st_gid),
+                  "index owner for %r (%s) is %s:%s, expected %d:%d"
+                  % (relative, impl.name, entry["uid"], entry["gid"],
+                     source_stat.st_uid, source_stat.st_gid))
+
+    listed = impl.run(["list", destination, "--when", "current"])
+    check(listed.returncode == 0,
+          "list --when current (%s) exited %d:\n%s\n%s"
+          % (impl.name, listed.returncode, listed.stdout, listed.stderr))
+    if os.name == "nt":
+        check("-:-" in listed.stdout,
+              "list (%s) does not show -:- owners on Windows:\n%s"
+              % (impl.name, listed.stdout))
+    else:
+        # Node ddb parses uid/gid as numbers and prints '-' for a
+        # falsy value, so root's 0:0 lists as -:- there; Blood
+        # prints the recorded 0:0. Accept Node's rendering.
+        uid_text = str(source.stat().st_uid)
+        gid_text = str(source.stat().st_gid)
+        if impl.name == "node":
+            uid_text = uid_text if source.stat().st_uid else "-"
+            gid_text = gid_text if source.stat().st_gid else "-"
+        owner_text = "%s:%s" % (uid_text, gid_text)
+        check(owner_text in listed.stdout,
+              "list (%s) does not show owner %s:\n%s"
+              % (impl.name, owner_text, listed.stdout))
+
+    restored = case_dir / "restored"
+    impl.restore(destination, restored)
+    if os.name != "nt":
+        for relative in ("a.txt", "sub/b.txt", "sub"):
+            restored_stat = (restored / relative).stat()
+            source_stat = (source / relative).stat()
+            check((restored_stat.st_uid, restored_stat.st_gid)
+                  == (source_stat.st_uid, source_stat.st_gid),
+                  "restored %s owner (%s) is %d:%d, expected %d:%d"
+                  % (relative, impl.name, restored_stat.st_uid,
+                     restored_stat.st_gid, source_stat.st_uid,
+                     source_stat.st_gid))
+
+        # Group drift on an otherwise unchanged file is fixed up
+        # by a re-restore, like mode/mtime drift. Only when the
+        # user belongs to another group they may chgrp to.
+        current_gid = (restored / "a.txt").stat().st_gid
+        other_groups = [gid for gid in os.getgroups()
+                        if gid != current_gid]
+        if other_groups:
+            try:
+                os.chown(restored / "a.txt", -1, other_groups[0])
+            except OSError:
+                other_groups = []
+        if other_groups:
+            again = impl.restore(destination, restored)
+            check("not changed" in again.stdout,
+                  "re-restore (%s) did not report not changed:\n%s"
+                  % (impl.name, again.stdout))
+            check((restored / "a.txt").stat().st_gid == current_gid,
+                  "re-restore (%s) did not fix group drift on a.txt"
+                  % impl.name)
+
+    # A plain re-restore reports no ownership errors: already-
+    # correct ownership is left alone, not chowned noisily.
+    again = impl.restore(destination, restored)
+    check("could not set ownership" not in again.stderr,
+          "re-restore (%s) reported ownership errors:\n%s"
+          % (impl.name, again.stderr))
+
+
 def case_restore_directory_mode_and_mtime(context, impl):
     """Restored directories get their recorded mode and mtime, set
     after their children so writing children does not bump them.
@@ -1249,6 +1348,8 @@ CASES = [
      case_incremental_reuse_and_check_hash),
     ("verify/restore verbose", "single", case_verify_restore_verbose),
     ("restore mode and mtime", "single", case_restore_mode_and_mtime),
+    ("ownership recorded and restored", "single",
+     case_ownership_recorded_and_restored),
     ("restore directory mode and mtime", "single",
      case_restore_directory_mode_and_mtime),
     ("restore skips unchanged, heals changed", "single",

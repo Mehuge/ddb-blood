@@ -147,7 +147,7 @@ pub fn when_or_current(options: Options) -> str {
     "current"
 }
 
-pub fn run(arguments: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+pub fn run(arguments: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, OwnershipSys, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
     let .Some(options) = parse_args(arguments) else {
         std.sys.Stdio.eprintln(usage())
         return 2
@@ -196,8 +196,11 @@ pub fn run(arguments: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys
     2
 }
 
-pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
-    provide { std.sys.Host } {
+pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    // FsSys and OwnershipSys are the FFI services behind recording
+    // and restoring uid/gid (ownership.blood); on Windows both are
+    // provided but never called, ownership being skipped there.
+    provide { std.sys.Host, std.sys.FsSys, OwnershipSys } {
         run(std.os.args())?
     }
 }

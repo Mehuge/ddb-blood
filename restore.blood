@@ -115,17 +115,20 @@ pub fn mode_setting_applies(operating_system: std.os.Os, is_directory: bool) -> 
     true
 }
 
-// Set a restored file or directory's mode and times from its index
-// entry, as Node ddb's chstat does: permission bits, atime now,
-// mtime from the entry. Ownership is not restored (uid/gid are not
-// recorded). Mode and times are best-effort in the Node sense: a
+// Set a restored file or directory's ownership, mode and times
+// from its index entry, as Node ddb's chstat does: owner (only
+// when recorded and different, see ownership.blood), permission
+// bits, atime now, mtime from the entry. Ownership goes first
+// because chown clears setuid/setgid bits. All three are
+// best-effort in the Node sense: a
 // permission failure is reported on stderr and the restore carries
 // on, because the content is already safely in place. On Windows
 // std.sys.set_file_mode maps the write bits to the read-only
 // attribute for files, so file mode restore there is only the
 // read-only bit; directory mode is skipped (see
 // mode_setting_applies) and times still apply.
-pub fn apply_entry_mode_and_mtime(path: str, entry: Entry, is_directory: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.Malformed } {
+pub fn apply_entry_ownership_mode_and_mtime(path: str, entry: Entry, is_directory: bool) needs { std.sys.Fs, std.sys.FsSys, OwnershipSys, std.sys.Stdio } fails { std.Malformed } {
+    apply_entry_ownership(path, entry)
     let modified_time = std.time.parse_rfc3339(entry.mtime)?
     if mode_setting_applies(std.os.target(), is_directory) {
         set_mode_reporting_failure(path, entry_permission_bits(entry, is_directory))
@@ -202,7 +205,7 @@ priv fn target_state_for_read_error(move error: std.sys.IoError) -> TargetFileSt
     fail error
 }
 
-pub fn restore(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+pub fn restore(options: Options) -> u8 needs { std.sys.Fs, std.sys.FsSys, OwnershipSys, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let set_name = set_name_or_default(options)
     let when = when_or_current(options)
     if !is_safe_instance_name(set_name) || !is_safe_instance_name(when) {
@@ -229,7 +232,7 @@ pub fn restore(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sy
     let unchanged_count: u64 = 0
     let skipped_count: u64 = 0
     let corrupt_count: u64 = 0
-    // Directory mode and mtime are applied after every child is in
+    // Directory ownership, mode and mtime are applied after every child is in
     // place, deepest first, because writing a child bumps its
     // parent directory's mtime. Node ddb never restores directory
     // times at all; this is the cheap improvement on it.
@@ -254,7 +257,7 @@ pub fn restore(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sy
             continue
         }
         if target_state is .Unchanged {
-            apply_entry_mode_and_mtime(target_path, entry, false)?
+            apply_entry_ownership_mode_and_mtime(target_path, entry, false)?
             std.sys.Stdio.write_out("$target_path not changed\n")?
             unchanged_count += 1
             continue
@@ -273,7 +276,7 @@ pub fn restore(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sy
         // overwrites listed paths only.
         let blob_outcome = inflate_blob(store, entry.hash, entry.size, .Some(target_path.clone()), unique_suffix)?
         if blob_outcome is .Good {
-            apply_entry_mode_and_mtime(target_path, entry, false)?
+            apply_entry_ownership_mode_and_mtime(target_path, entry, false)?
             restored_count += 1
             continue
         }
@@ -284,7 +287,7 @@ pub fn restore(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sy
     while directories_remaining > 0 {
         directories_remaining -= 1
         let directory_entry = directory_entries[directories_remaining]
-        apply_entry_mode_and_mtime(join_path(output_root, directory_entry.path), directory_entry, true)?
+        apply_entry_ownership_mode_and_mtime(join_path(output_root, directory_entry.path), directory_entry, true)?
     }
     let summary = "Restored $restored_count files to $output_root, $unchanged_count unchanged, $corrupt_count corrupt"
     if skipped_count > 0 {

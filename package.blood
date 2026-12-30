@@ -2,4 +2,9 @@ Package {
     name: "ddb_blood"
     version: "0.1.0"
     entry: "ddb_blood.main"
+    // The only C symbols reached directly: lstat through std's
+    // FsSys binding (to record uid/gid, which std.sys.Stat omits)
+    // and chown through OwnershipSys in ownership.blood (to restore
+    // them). Both are libc, already linked; no new dependency.
+    ffi: Ffi { symbols: ["lstat", "chown"] }
 }

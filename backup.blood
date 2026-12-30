@@ -56,7 +56,7 @@ pub struct BackupFlags {
     pub check_hash: bool
 }
 
-pub fn backup(source_dir: str, destination: str, set_name: str, move filter_rules: Vec<FilterRule>, flags: BackupFlags) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+pub fn backup(source_dir: str, destination: str, set_name: str, move filter_rules: Vec<FilterRule>, flags: BackupFlags) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
     if !is_safe_instance_name(set_name) {
         std.sys.Stdio.eprintln("error: unsafe set name $set_name")
         return 2
@@ -138,12 +138,15 @@ pub fn report_progress_and_flush_running_index_if_due(mut run: BackupRun, stats:
     std.sys.write_text(index_path(run.store.destination, run.set_name, "running"), index_text)?
 }
 
-pub fn walk(directory: str, relative_path: str, mut run: BackupRun, mut stats: Stats, mut index_text: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+pub fn walk(directory: str, relative_path: str, mut run: BackupRun, mut stats: Stats, mut index_text: str) needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
     let directory_stat = std.sys.Fs.stat(directory)?
     stats.folders += 1
     let directory_mtime = iso_millis(directory_stat.modified)
+    let directory_owner = recorded_owner(directory)?
     append_entry(mut index_text, Entry {
         kind: "D",
+        uid: directory_owner.uid,
+        gid: directory_owner.gid,
         mode: octal(directory_stat.mode.to_u64()),
         ctime: iso_millis(directory_stat.changed),
         mtime: directory_mtime.clone(),
@@ -190,7 +193,7 @@ pub fn walk(directory: str, relative_path: str, mut run: BackupRun, mut stats: S
     }
 }
 
-pub fn backup_file(file_path: str, relative_path: str, mut run: BackupRun, mut stats: Stats, mut index_text: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+pub fn backup_file(file_path: str, relative_path: str, mut run: BackupRun, mut stats: Stats, mut index_text: str) needs { std.sys.Fs, std.sys.FsSys, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
     let file_stat = std.sys.Fs.stat(file_path)?
     let file_size = file_stat.len
     let file_ctime = iso_millis(file_stat.changed)
@@ -231,8 +234,11 @@ pub fn backup_file(file_path: str, relative_path: str, mut run: BackupRun, mut s
         stats.stored_files += 1
         stats.stored_bytes += file_size
     }
+    let file_owner = recorded_owner(file_path)?
     append_entry(mut index_text, Entry {
         kind: "F",
+        uid: file_owner.uid,
+        gid: file_owner.gid,
         mode: octal(file_stat.mode.to_u64()),
         ctime: file_ctime.clone(),
         mtime: file_mtime.clone(),
@@ -264,7 +270,7 @@ pub fn backup_file(file_path: str, relative_path: str, mut run: BackupRun, mut s
 // subfolders that are not excluded (a later --include won), and back
 // those up normally. Files sitting directly in an excluded folder
 // are not rescued, exactly as in Node: only folders are scanned.
-pub fn scan_excluded_directory(directory: str, relative_path: str, mut run: BackupRun, mut stats: Stats, mut index_text: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+pub fn scan_excluded_directory(directory: str, relative_path: str, mut run: BackupRun, mut stats: Stats, mut index_text: str) needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
     let directory_entries = std.sys.Fs.list(directory)?
     directory_entries.sort_by { left, right => std.text.cmp(left.name, right.name) }
     for directory_entry in directory_entries {
@@ -342,7 +348,9 @@ pub fn load_previous_backup(destination: str, set_name: str, source_dir: str) ->
 // and mtime all match the previous entry exactly, and the file was
 // not modified after that backup was taken. Mode and ownership are
 // not compared, as in Node; the new index entry still records the
-// current mode.
+// current mode and owner. An ownership-only change still defeats
+// reuse and shows u, because chown bumps ctime and ctime is
+// compared -- Node's sameAsLastBackup behaves the same way.
 pub fn file_unchanged_since_previous_backup(previous_entry: Option<Entry>, current_size: u64, current_ctime: str, current_mtime: str, previous_backup_time: str) -> bool {
     let .Some(previous) = previous_entry else { return false }
     previous.size == current_size

@@ -7,11 +7,10 @@ namespace ddb_blood
 // does this one. Blood writes 0.
 pub struct Entry {
     pub kind: str
-    // Owner ids as written in the index. Blood does not record them
-    // (its Stat does not expose them), so entries it writes have
-    // both empty and format as "::mode", as Node ddb does on
-    // Windows; entries parsed from a Node-written index keep theirs
-    // so list can print them.
+    // Owner ids as written in the index: decimal uid/gid recorded
+    // on Linux/macOS (see ownership.blood), both empty on Windows
+    // and in indexes written before ownership was recorded, which
+    // format as "::mode" exactly as Node ddb writes them there.
     pub uid: str = ""
     pub gid: str = ""
     pub mode: str
@@ -55,7 +54,7 @@ pub fn parse_entry(line: str) -> Option<Entry> {
         return .None
     }
     let (uid, gid, mode) = owner_mode_parts(owner_mode)
-    if !is_octal_mode(mode) {
+    if !is_octal_mode(mode) || !is_owner_id(uid) || !is_owner_id(gid) {
         return .None
     }
     let .Some(size) = parse_count(size_text) else { return .None }
@@ -147,10 +146,9 @@ pub fn is_safe_relative_path(path: str, allow_empty: bool) -> bool {
     true
 }
 
-// Split the "uid:gid:mode" token. Blood writes "::mode" because
-// uid/gid are not recorded (see README gaps), so both come back
-// empty for its own indexes; a token with no colons at all is all
-// mode, with empty owners.
+// Split the "uid:gid:mode" token. Windows-written and older
+// indexes have "::mode", so both owners come back empty there; a
+// token with no colons at all is all mode, with empty owners.
 pub fn owner_mode_parts(owner_mode_token: str) -> (str, str, str) {
     let fields = owner_mode_token.split(":")
     if fields.len() >= 3 {
@@ -216,4 +214,8 @@ test "malformed entry lines are rejected" {
     assert parse_entry("F ::100644 2026-12-27T10:00:00.000Z 2026-12-27T10:00:00.000Z - 5 $hash 0 \"\"").is_none()
     assert parse_entry("D ::40755 2026-12-27T10:00:00.000Z 2026-12-27T10:00:00.000Z - 9 abc 0 \"dir\"").is_none()
     assert parse_entry("F ::1000644 2026-12-27T10:00:00.000Z 2026-12-27T10:00:00.000Z - 5 $hash 0 \"x.txt\"").is_none()
+    // A non-numeric or out-of-range owner is a corrupt index, not
+    // something to hand to chown.
+    assert parse_entry("F root:20:100644 2026-12-27T10:00:00.000Z 2026-12-27T10:00:00.000Z - 5 $hash 0 \"x.txt\"").is_none()
+    assert parse_entry("F 4294967296:20:100644 2026-12-27T10:00:00.000Z 2026-12-27T10:00:00.000Z - 5 $hash 0 \"x.txt\"").is_none()
 }

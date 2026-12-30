@@ -7,7 +7,8 @@ with the **hash-v5** store format. So far it is the sync local core only:
 `backup`, `restore`, `verify`, `list`, `cat`, all streaming
 (phase 2), with incremental reuse of unchanged files (phase 3),
 restore fidelity — mode, mtime, skip-unchanged, `--force`
-(phase 4) — and read-only inspection: list sets/instances/files,
+(phase 4), ownership recorded and restored on Linux/macOS
+(extra phase) — and read-only inspection: list sets/instances/files,
 cat a file out of a backup, whole-store fsck (phase 5 read-only;
 `clean`/`rm` are still to come).
 No server, no
@@ -180,11 +181,21 @@ too, applied after the children, deepest first, so writing children
 does not bump a parent directory's mtime — Node ddb never restores
 directory times. Directory modes gain owner execute (`mode|0o100`,
 as Node ddb's mkdir does) so a restored directory is always
-enterable. Ownership is not restored: uid/gid are not recorded.
-Mode and times are best-effort in the Node sense — a permission
-failure is reported on stderr and the restore carries on, since the
-content is already in place. On Windows, file mode restore is only
-the read-only attribute (that is what Blood's
+enterable. Ownership is recorded and restored on Linux/macOS:
+backup writes each entry's real uid/gid into the index (Node ddb's
+format, decimal, no padding), and restore chowns files and
+directories back — only when an owner is recorded and differs from
+who owns the target now, and before mode is set, because chown
+clears setuid/setgid bits. On Windows uid/gid are written empty
+(`::100644`, as Node ddb does there) and ownership is skipped;
+indexes with no recorded owner restore as before. Ownership, mode
+and times are best-effort in the Node sense — a permission failure
+(chown usually only succeeds as root, or within limits for your
+own files) is reported on stderr and the restore carries on, since
+the content is already in place. Note the trust implication of
+restoring as root: the index chooses who owns the restored files,
+so only restore indexes you trust with that power. On Windows,
+file mode restore is only the read-only attribute (that is what Blood's
 `std.sys.set_file_mode` maps the write bits to there) and directory
 mode is skipped — Windows has no directory permission bits, and
 opening a directory to set them fails there. Times still apply to
@@ -193,7 +204,7 @@ files and directories alike.
 A file already at the restore target with the same size is hashed
 in full, as Node ddb does; same hash means it is reported
 `<path> not changed` (always, not only under `--verbose`, as in
-Node ddb), its content is left alone, and only mode and mtime are
+Node ddb), its content is left alone, and only ownership, mode and mtime are
 fixed up. So re-restoring over an up-to-date tree rewrites nothing,
 at the cost of hashing every existing file; a fresh restore hashes
 nothing. A changed file is rewritten via the temporary-file rename,
@@ -288,9 +299,6 @@ python3 tests-cross/run_cross_tests.py --blood ./ddb --node "node /path/to/ddb/d
 
 ## Known gaps vs Node ddb
 
-- uid/gid written empty (`::100644`, as Node ddb does on Windows) — Blood's
-  `Stat` does not expose them. Node ddb's parser accepts this.
-- Ownership is not restored (uid/gid are not recorded, above).
 - Symlinks and special files are skipped (counted), as in Node ddb.
 - No `clean`/`rm` yet (phase 5 destructive half), no server/auth/remote
   (phase 6), no hash-v3/v4 (never).
@@ -362,8 +370,8 @@ are restored after the children, deepest first (Node ddb sets
 directory mode only at mkdir and never restores directory times).
 Windows file mode restore is the read-only attribute only and
 directory mode is skipped there (opening a directory to set it
-fails on Windows; directory times still apply); ownership is
-probably never (uid/gid are not even recorded; see Known gaps).
+fails on Windows; directory times still apply). Ownership was
+left out then and added later; see the extra phase below.
 
 Cross-suite after the change: 45 passed, 4 expected failures (known
 Node ddb divergences, now including directory mtimes), 0 failed.
@@ -390,6 +398,22 @@ and `rm` (remove entries from an index, then prune
 newly-unreferenced blobs). Both dry-run by default, and only once
 the fsck reference scan they depend on has mileage.
 
+### Extra phase — ownership (done 2026-12-30)
+
+uid/gid are recorded on backup and restored with chown, on
+Linux/macOS; Windows keeps writing them empty, as Node ddb does
+there. Blood's `std.sys.Stat` omits uid/gid, but std binds `lstat`
+and ships `stat_uid`/`stat_gid` readers for the raw buffer, so
+recording needs no hand-rolled stat layout; restoring uses one
+`extern service` declaration for libc `chown` (`ownership.blood`),
+gated by the `ffi` symbol list in `package.blood`. No new
+dependency — both symbols are in the libc already linked. Chown is
+best-effort, only when the recorded owner differs from the
+target's current owner, and runs before mode restore because chown
+clears setuid/setgid bits. An ownership-only change shows `u` on
+the next backup and is re-hashed: chown bumps ctime, and ctime is
+part of the reuse comparison, exactly as in Node ddb.
+
 ### Phase 6 — server / remote
 
 Last, and biggest. `pkg/http` exists, but Blood's TLS is unaudited, and
@@ -413,6 +437,7 @@ field (kept only for backward compatibility, always `0`).
 - `store.blood` — hash-v5 blob paths, config, streaming hash/gzip blob IO
 - `index.blood` — V2 index entry format/parse
 - `filter.blood` — include/exclude glob rules
+- `ownership.blood` — uid/gid recording (std `lstat`) and restore (`chown` FFI)
 - `util.blood` — hex, octal, ISO timestamps, path helpers
 
 SHA-256 is `std.crypto.sha256`; gzip is `std.compress.gzip`. Both are in
