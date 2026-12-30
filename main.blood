@@ -2,7 +2,7 @@ namespace ddb_blood
 
 pub fn usage() -> str {
     """
-ddb (Blood rewrite, local hash-v5 only)
+ddb (Blood rewrite, hash-v5)
   ddb backup  DEST --source SRC [--set-name NAME] [--exclude PATTERN] [--include PATTERN]... [--deep-scan] [--check-hash] [--verbose] [--terse]
   ddb restore DEST [--output DIR] [--force] [--set-name NAME] [--when current|STAMP] [--exclude PATTERN] [--include PATTERN]... [--verbose]
   ddb verify  DEST [--set-name NAME] [--when current|STAMP] [--verbose]
@@ -10,8 +10,12 @@ ddb (Blood rewrite, local hash-v5 only)
   ddb cat     DEST [--set-name NAME] [--when current|STAMP] PATH...
   ddb clean   DEST [--dry-run] [--yes]
   ddb rm      DEST [--set-name NAME] [--when current|STAMP|all] [--dry-run] [--yes] PATH...
+  ddb server  DEST [--port PORT] [--bind ADDRESS]
 
-clean and rm preview by default and only delete with --yes.
+DEST is a local directory or http://host:port/ for a remote server.
+Remote commands take --access-key KEY; --require-v2 refuses to fall
+back to the Node ddb (v1) protocol. clean and rm preview by default
+and only delete with --yes.
 """
 }
 
@@ -41,6 +45,15 @@ pub struct Options {
     // contradiction and an error, never silently one or the other.
     pub yes: bool
     pub dry_run: bool
+    // Remote: the access key for --access-key (empty when not
+    // given; a v2 server always requires one, a Node server only
+    // when its auth.json exists), and --require-v2, which refuses
+    // the loud fallback to Node's v1 protocol.
+    pub access_key: str
+    pub require_v2: bool
+    // Server: listen port and bind address.
+    pub port: u64
+    pub bind_address: str
 }
 
 // .None means the arguments were not understood: an unknown flag, a flag
@@ -64,6 +77,10 @@ pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
         force: false,
         yes: false,
         dry_run: false,
+        access_key: "",
+        require_v2: false,
+        port: 4444,
+        bind_address: "0.0.0.0",
     }
     let argument_index: u64 = 0
     while argument_index < arguments.len() {
@@ -103,15 +120,33 @@ pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
             argument_index += 1
             continue
         }
+        if argument == "--require-v2" {
+            options.require_v2 = true
+            argument_index += 1
+            continue
+        }
         if argument.starts_with("--") {
-            if argument_index + 1 >= arguments.len() {
-                return .None
+            // --flag=value, as Node ddb's manual spells --access-key.
+            let flag_name = argument.clone()
+            let inline_value = ""
+            let equals_at = argument.find("=") ?? argument.len()
+            if equals_at < argument.len() {
+                flag_name = argument[0..equals_at].clone()
+                inline_value = argument[equals_at + 1..argument.len()].clone()
             }
-            let flag_value = arguments[argument_index + 1]
-            if flag_value.starts_with("--") {
-                return .None
+            let flag_value = inline_value
+            let consumed: u64 = 1
+            if flag_value.is_empty() {
+                if argument_index + 1 >= arguments.len() {
+                    return .None
+                }
+                flag_value = arguments[argument_index + 1].clone()
+                if flag_value.starts_with("--") {
+                    return .None
+                }
+                consumed = 2
             }
-            match argument {
+            match flag_name {
                 "--source" => options.source_dir = flag_value.clone(),
                 "--from" => options.source_dir = flag_value.clone(),
                 "--dest" => options.destination = flag_value.clone(),
@@ -121,9 +156,18 @@ pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
                 "--when" => options.when = .Some(flag_value.clone()),
                 "--exclude" => options.filter_rules.push(exclude_rule(flag_value)),
                 "--include" => options.filter_rules.push(include_rule(flag_value)),
+                "--access-key" => options.access_key = flag_value.clone(),
+                "--bind" => options.bind_address = flag_value.clone(),
+                "--port" => {
+                    let .Some(port) = parse_count(flag_value) else { return .None }
+                    if port == 0 || port > 65535 {
+                        return .None
+                    }
+                    options.port = port
+                },
                 _ => return .None,
             }
-            argument_index += 2
+            argument_index += consumed
             continue
         }
         if options.command.is_empty() {
@@ -168,10 +212,17 @@ pub fn when_or_current(options: Options) -> str {
     "current"
 }
 
-pub fn run(arguments: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, OwnershipSys, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+pub fn run(arguments: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, OwnershipSys, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
     let .Some(options) = parse_args(arguments) else {
         std.sys.Stdio.eprintln(usage())
         return 2
+    }
+    if is_remote_destination(options.destination) {
+        if options.command == "server" {
+            std.sys.Stdio.eprintln("error: server needs a local DEST directory")
+            return 2
+        }
+        return remote_command(options)?
     }
     if options.command == "backup" {
         if options.source_dir.is_empty() || options.destination.is_empty() {

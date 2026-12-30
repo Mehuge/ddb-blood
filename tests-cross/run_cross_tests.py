@@ -43,6 +43,7 @@ import re
 import shlex
 import stat as stat_module
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -1545,6 +1546,126 @@ def case_rm_when_current_edits_newest_instance(context, impl):
           "instance too" % impl.name)
 
 
+
+# --------------------------------------------------------------------------
+# Remote cases: servers on ephemeral ports, torn down reliably
+# --------------------------------------------------------------------------
+
+def free_port():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+class RunningServer:
+    """One implementation's server over a store directory, with an
+    auth.json requiring the test access key."""
+
+    def __init__(self, impl, destination, access_key="test-access-key"):
+        self.impl = impl
+        self.destination = Path(destination)
+        self.destination.mkdir(parents=True, exist_ok=True)
+        (self.destination / "auth.json").write_text(json.dumps(
+            {"keys": {access_key: {"userid": "alice",
+                                   "allow": ["127.0.0.1", "::1"]}}}))
+        self.access_key = access_key
+        self.port = free_port()
+        self.url = "http://127.0.0.1:%d/" % self.port
+        arguments = impl.command + ["server", str(self.destination),
+                                    "--port", str(self.port),
+                                    "--bind", "127.0.0.1"]
+        if impl.name == "node":
+            arguments.append("--http")
+        self.process = subprocess.Popen(
+            arguments, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True)
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            if self.process.poll() is not None:
+                output = self.process.stdout.read()
+                raise CaseFailure("server (%s) exited early:\n%s"
+                                  % (impl.name, output))
+            try:
+                with socket.create_connection(("127.0.0.1", self.port),
+                                              timeout=1):
+                    return
+            except OSError:
+                time.sleep(0.1)
+        self.stop()
+        raise CaseFailure("server (%s) did not start listening" % impl.name)
+
+    def stop(self):
+        if self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait(timeout=10)
+
+
+def case_remote_v1_blood_client_node_server(context, impls):
+    """Blood client against a Node server (v1): backup, reuse,
+    list, verify, restore; cat/rm/clean-preview refused cleanly;
+    --require-v2 refuses; wrong key refused; the store the Node
+    server wrote verifies locally with both implementations."""
+    blood = impls["blood"]
+    node = impls["node"]
+    root = context.fresh_dir("remote-v1")
+    source = make_basic_source(root / "source")
+    destination = root / "destination"
+    server = RunningServer(node, destination)
+    try:
+        key = ["--access-key", server.access_key]
+        first = blood.run(["backup", server.url, "--source", source,
+                           "--set-name", "test"] + key)
+        check(first.returncode == 0,
+              "v1 backup failed:\n%s\n%s" % (first.stdout, first.stderr))
+        check("v1" in first.stderr,
+              "v1 fallback was not loud:\n%s" % first.stderr)
+        second = blood.run(["backup", server.url, "--source", source,
+                            "--set-name", "test", "--verbose"] + key)
+        check(second.returncode == 0 and "stored 0 new blobs" in second.stdout,
+              "second v1 backup did not reuse:\n%s\n%s"
+              % (second.stdout, second.stderr))
+        listed = blood.run(["list", server.url, "--set-name", "test",
+                            "--when", "current"] + key)
+        check(listed.returncode == 0 and "notes.txt" in listed.stdout,
+              "v1 list failed:\n%s\n%s" % (listed.stdout, listed.stderr))
+        verified = blood.run(["verify", server.url, "--set-name", "test"] + key)
+        check(verified.returncode == 0,
+              "v1 verify failed:\n%s\n%s" % (verified.stdout, verified.stderr))
+        output = root / "restored"
+        restored = blood.run(["restore", server.url, "--set-name", "test",
+                              "--output", output] + key)
+        check(restored.returncode == 0,
+              "v1 restore failed:\n%s\n%s" % (restored.stdout, restored.stderr))
+        check_trees_match(source, output, "v1 restore")
+        for command, extra in (("cat", ["notes.txt"]), ("rm", ["notes.txt"]),
+                               ("clean", [])):
+            refused = blood.run([command, server.url, "--set-name", "test"]
+                                + extra + key)
+            check(refused.returncode != 0,
+                  "v1 %s should refuse cleanly, exited 0:\n%s"
+                  % (command, refused.stdout))
+        required = blood.run(["list", server.url, "--require-v2"] + key)
+        check(required.returncode != 0,
+              "--require-v2 against a Node server should fail")
+        wrong = blood.run(["list", server.url, "--access-key", "wrong-key"])
+        check(wrong.returncode != 0, "wrong access key should fail")
+    finally:
+        server.stop()
+    # The store on disk is a plain hash-v5 store (under alice/ for
+    # the index, as Node lays out authenticated backups).
+    check((destination / "backups" / "alice" / "test.current").is_file(),
+          "Node server did not write alice/test.current")
+    local = node.run(["verify", destination, "--set-name", "test",
+                      "--userid", "alice", "--verbose"])
+    check(local.returncode == 0 and "CORRUPT" not in local.stdout,
+          "local Node verify of the remotely-written store failed:\n%s\n%s"
+          % (local.stdout, local.stderr))
+
+
 # --------------------------------------------------------------------------
 # Case registry and runner
 # --------------------------------------------------------------------------
@@ -1610,6 +1731,8 @@ CASES = [
      case_cross_backup_verify_restore),
     ("GOLDEN cross large files", "cross", case_cross_large_files),
     ("merge destinations by copying", "pair", case_merge_destinations),
+    ("remote v1 blood client node server", "remote",
+     case_remote_v1_blood_client_node_server),
 ]
 
 # Cases where an implementation is known to diverge from the manual /
@@ -1707,6 +1830,14 @@ def build_runs(implementations, only_text):
                     runs.append((label,
                                  lambda ctx, f=function, w=writer, r=reader: f(ctx, w, r),
                                  None))
+        if kind == "remote":
+            impls = {impl.name: impl for impl in implementations}
+            if len(impls) < 2:
+                runs.append(("%s [needs both implementations]" % case_name,
+                             None, None))
+                continue
+            runs.append((case_name,
+                         lambda ctx, f=function, i=impls: f(ctx, i), None))
         if kind == "pair":
             first = implementations[0]
             second = implementations[-1]

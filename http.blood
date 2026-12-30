@@ -1,0 +1,468 @@
+namespace ddb_blood
+
+// Minimal HTTP/1.1 over raw sockets, client and server sides.
+//
+// Why hand-rolled: Blood's http package cannot stream an upload
+// (the whole blob would sit in RAM), and blobs are the one thing
+// here that can be arbitrarily large. std.sys.Net gives blocking
+// TCP with send/recv, which is all this needs. Bodies stream in
+// chunks both ways; only headers and small control messages are
+// ever held whole, and those are size-capped.
+//
+// One request per connection, Connection: close. That costs a TCP
+// handshake per request, which v2's batch endpoints exist to
+// amortise; v1 against a Node server pays it per file, as Node's
+// own client effectively does with maxSockets 1 and keep-alive
+// aside. Simplicity and correctness first: no keep-alive state
+// machine to get wrong, no pipelining, a dropped connection can
+// never corrupt the next request.
+
+// Headers larger than this are refused, either direction. Real
+// headers here are a few hundred bytes; the cap exists so a
+// hostile or broken peer cannot make us buffer without limit.
+pub const largest_http_headers: u64 = 65536
+pub const http_chunk_size: u64 = 65536
+
+pub struct HttpConnection {
+    pub socket: std.os.Fd
+    // Bytes received but not yet consumed: recv() returns whatever
+    // the kernel had, which is rarely exactly one header block or
+    // one body chunk.
+    pub buffered: Vec<u8>
+    pub peer_closed: bool
+}
+
+pub struct HttpMessage {
+    // Request: method. Response: "".
+    pub method: str
+    // Request: path. Response: "".
+    pub path: str
+    // Response: status code. Request: 0.
+    pub status: u64
+    // Response: reason phrase (Node puts the login token here).
+    pub reason: str
+    pub headers: Map<str, str>
+}
+
+pub fn http_header(message: HttpMessage, name: str) -> str {
+    let .Some(value) = message.headers.lookup(name) else { return "" }
+    value.clone()
+}
+
+// Connect to host:port, resolving the name and trying each
+// address in resolver order. .None when nothing connects; the
+// caller reports it with the destination the user typed.
+pub fn http_connect(host: str, port: u16) -> Option<HttpConnection> needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+    let resolved = try std.sys.Dns.resolve(host)
+    let .Ok(addresses) = resolved else {
+        std.sys.Stdio.eprintln("error: cannot resolve $host")
+        return .None
+    }
+    for address_text in addresses {
+        let parsed = try std.sys.IpAddr.parse(address_text)
+        let .Ok(ip) = parsed else { continue }
+        let socket_address = std.sys.SocketAddr.from_ip(ip, port)
+        let connected = try std.sys.Net.connect(socket_address, .None)
+        let .Ok(socket) = connected else { continue }
+        return .Some(HttpConnection { socket: socket, buffered: [], peer_closed: false })
+    }
+    .None
+}
+
+pub fn http_close(move connection: HttpConnection) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move connection.socket)
+}
+
+// Receive more bytes into the buffer. False at end of stream.
+priv fn http_fill(mut connection: HttpConnection) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    if connection.peer_closed {
+        return false
+    }
+    let received = std.bytes.Bytes.new()
+    let count = std.sys.Net.recv(connection.socket, mut received)?
+    if count == 0 {
+        connection.peer_closed = true
+        return false
+    }
+    connection.buffered.push_bytes(received.view_of())
+    true
+}
+
+// Drop the first count buffered bytes.
+priv fn http_consume(mut connection: HttpConnection, count: u64) {
+    let remaining: Vec<u8> = []
+    remaining.push_bytes(connection.buffered[count..connection.buffered.len()])
+    connection.buffered = remaining
+}
+
+// One CRLF- or LF-terminated line, without the terminator. .None
+// at end of stream with nothing buffered, or when the line grows
+// past the header cap (a peer that never sends a newline).
+pub fn http_read_line(mut connection: HttpConnection) -> Option<str> needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    while true {
+        let newline_at = std.bytes.find_byte(connection.buffered, 0, connection.buffered.len(), 10)
+        if newline_at < connection.buffered.len() {
+            let line_end = newline_at
+            if line_end > 0 && connection.buffered[line_end - 1] == 13 {
+                line_end -= 1
+            }
+            let line = std.text.from_utf8_slice(connection.buffered[0..line_end])?
+            http_consume(mut connection, newline_at + 1)
+            return .Some(line)
+        }
+        if connection.buffered.len() > largest_http_headers {
+            return .None
+        }
+        if !http_fill(mut connection)? {
+            if connection.buffered.is_empty() {
+                return .None
+            }
+            let line = std.text.from_utf8(connection.buffered)?
+            connection.buffered = []
+            return .Some(line)
+        }
+    }
+    .None
+}
+
+// Exactly count bytes, or fewer only at end of stream. Callers
+// that need exactness compare the length themselves: a short body
+// is a truncated upload/download and must not pass as complete.
+pub fn http_read_exact(mut connection: HttpConnection, count: u64) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    while connection.buffered.len() < count {
+        if !http_fill(mut connection)? {
+            break
+        }
+    }
+    let available = count
+    if connection.buffered.len() < available {
+        available = connection.buffered.len()
+    }
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(connection.buffered[0..available])
+    http_consume(mut connection, available)
+    bytes
+}
+
+// Read a request or response head: start line plus headers, names
+// lowercased. .None when the peer sent nothing, sent garbage, or
+// exceeded the header cap. is_response selects status-line parsing.
+pub fn http_read_message(mut connection: HttpConnection, is_response: bool) -> Option<HttpMessage> needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let .Some(start_line) = http_read_line(mut connection)? else { return .None }
+    let message = HttpMessage { method: "", path: "", status: 0, reason: "", headers: Map.new() }
+    if is_response {
+        // HTTP/1.1 200 OK -- reason may contain spaces (and, from a
+        // Node server, a login token).
+        let parts = start_line.split(" ")
+        if parts.len() < 2 || !parts[0].starts_with("HTTP/") {
+            return .None
+        }
+        let .Some(status) = parse_count(parts[1]) else { return .None }
+        message.status = status
+        let reason_start = parts[0].len() + 1 + parts[1].len()
+        if start_line.len() > reason_start + 1 {
+            message.reason = start_line[reason_start + 1..start_line.len()].clone()
+        }
+    }
+    if !is_response {
+        let parts = start_line.split(" ")
+        if parts.len() < 2 {
+            return .None
+        }
+        message.method = parts[0].clone()
+        message.path = parts[1].clone()
+    }
+    let header_bytes: u64 = 0
+    while true {
+        let .Some(line) = http_read_line(mut connection)? else { return .None }
+        if line.is_empty() {
+            return .Some(message)
+        }
+        header_bytes += line.len() + 2
+        if header_bytes > largest_http_headers {
+            return .None
+        }
+        let colon_at = std.bytes.find_byte(std.bytes.of_str(line), 0, line.len(), 58)
+        if colon_at >= line.len() {
+            return .None
+        }
+        let name = lowercased(line[0..colon_at])
+        let value = trimmed(line[colon_at + 1..line.len()])
+        message.headers.insert(name, value)
+    }
+    .None
+}
+
+pub fn lowercased(text: str) -> str {
+    let lowered = ""
+    for byte_index in 0..text.len() {
+        let byte = text.byte(byte_index)
+        if byte >= 65 && byte <= 90 {
+            lowered.push_byte(byte + 32)
+            continue
+        }
+        lowered.push_byte(byte & 127)
+    }
+    lowered
+}
+
+pub fn trimmed(text: str) -> str {
+    let start: u64 = 0
+    while start < text.len() && (text.byte(start) == 32 || text.byte(start) == 9) {
+        start += 1
+    }
+    let end = text.len()
+    while end > start && (text.byte(end - 1) == 32 || text.byte(end - 1) == 9 || text.byte(end - 1) == 13) {
+        end -= 1
+    }
+    text[start..end].clone()
+}
+
+// How a message body is framed. Exactly one of the two HTTP/1.1
+// ways, or neither (no body / body until close on a response).
+@derive(Copy)
+pub enum HttpBodyFraming {
+    ContentLength(u64),
+    Chunked,
+    UntilClose,
+    Empty,
+}
+
+pub fn http_body_framing(message: HttpMessage, is_response: bool) -> HttpBodyFraming {
+    let transfer_encoding = lowercased(http_header(message, "transfer-encoding"))
+    if transfer_encoding.contains("chunked") {
+        return .Chunked
+    }
+    let content_length = http_header(message, "content-length")
+    if !content_length.is_empty() {
+        let .Some(length) = parse_count(content_length) else { return .Empty }
+        return .ContentLength(length)
+    }
+    if is_response {
+        return .UntilClose
+    }
+    .Empty
+}
+
+// Streaming body reader: yields chunks until the body is done.
+// state is the caller's, threaded through: bytes remaining for
+// content-length, current chunk remaining for chunked, -1 done.
+@derive(Copy)
+pub struct HttpBodyReader {
+    pub framing: HttpBodyFraming
+    pub remaining: u64
+    pub chunk_remaining: u64
+    pub finished: bool
+}
+
+pub fn http_body_reader(message: HttpMessage, is_response: bool) -> HttpBodyReader {
+    let framing = http_body_framing(message, is_response)
+    let remaining: u64 = 0
+    if framing is .ContentLength(length) {
+        remaining = length
+    }
+    HttpBodyReader { framing: framing, remaining: remaining, chunk_remaining: 0, finished: framing is .Empty }
+}
+
+// Next body chunk, empty when the body is finished. A truncated
+// body (peer closed early) also ends here; callers that care
+// compare the total against what they expected, which every
+// blob transfer does via its hash and size.
+pub fn http_read_body_chunk(mut connection: HttpConnection, mut reader: HttpBodyReader) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    if reader.finished {
+        return []
+    }
+    match reader.framing {
+        .Empty => {
+            reader.finished = true
+            []
+        },
+        .ContentLength(_) => {
+            if reader.remaining == 0 {
+                reader.finished = true
+                return []
+            }
+            let wanted = reader.remaining
+            if wanted > http_chunk_size {
+                wanted = http_chunk_size
+            }
+            let bytes = http_read_exact(mut connection, wanted)?
+            reader.remaining -= bytes.len()
+            if bytes.is_empty() {
+                reader.finished = true
+            }
+            bytes
+        },
+        .UntilClose => {
+            if !connection.buffered.is_empty() {
+                let bytes: Vec<u8> = []
+                bytes.push_bytes(connection.buffered)
+                connection.buffered = []
+                return bytes
+            }
+            if !http_fill(mut connection)? {
+                reader.finished = true
+                return []
+            }
+            let bytes: Vec<u8> = []
+            bytes.push_bytes(connection.buffered)
+            connection.buffered = []
+            bytes
+        },
+        .Chunked => {
+            if reader.chunk_remaining == 0 {
+                let .Some(size_line) = http_read_line(mut connection)? else {
+                    reader.finished = true
+                    return []
+                }
+                let .Some(chunk_size) = parse_hex_count(trimmed(size_line)) else {
+                    reader.finished = true
+                    return []
+                }
+                if chunk_size == 0 {
+                    // Trailer headers, if any, end with a blank line.
+                    while true {
+                        let .Some(trailer) = http_read_line(mut connection)? else { break }
+                        if trailer.is_empty() {
+                            break
+                        }
+                    }
+                    reader.finished = true
+                    return []
+                }
+                reader.chunk_remaining = chunk_size
+            }
+            let wanted = reader.chunk_remaining
+            if wanted > http_chunk_size {
+                wanted = http_chunk_size
+            }
+            let bytes = http_read_exact(mut connection, wanted)?
+            reader.chunk_remaining -= bytes.len()
+            if bytes.is_empty() {
+                reader.finished = true
+                return []
+            }
+            if reader.chunk_remaining == 0 {
+                // The CRLF after each chunk.
+                let _ = http_read_line(mut connection)?
+            }
+            bytes
+        },
+    }
+}
+
+pub fn parse_hex_count(text: str) -> Option<u64> {
+    if text.is_empty() {
+        return .None
+    }
+    let value: u64 = 0
+    for byte_index in 0..text.len() {
+        let byte = text.byte(byte_index)
+        let digit: u64 = 0
+        if byte >= 48 && byte <= 57 {
+            digit = (byte - 48).to_u64()
+        }
+        if byte >= 97 && byte <= 102 {
+            digit = (byte - 87).to_u64()
+        }
+        if byte >= 65 && byte <= 70 {
+            digit = (byte - 55).to_u64()
+        }
+        if byte == 59 {
+            // Chunk extensions (";name=value") end the size.
+            return .Some(value)
+        }
+        if digit == 0 && byte != 48 {
+            return .None
+        }
+        value = value * 16 + digit
+        if value > 1099511627776 {
+            return .None
+        }
+    }
+    .Some(value)
+}
+
+pub fn hex_count(value: u64) -> str {
+    if value == 0 {
+        return "0"
+    }
+    let digits = "0123456789abcdef"
+    let reversed = ""
+    let remaining = value
+    while remaining > 0 {
+        reversed.push_byte(digits.byte(remaining % 16) & 127)
+        remaining /= 16
+    }
+    let text = ""
+    let index = reversed.len()
+    while index > 0 {
+        index -= 1
+        text.push_byte(reversed.byte(index) & 127)
+    }
+    text
+}
+
+pub fn http_send(connection: HttpConnection, bytes: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(connection.socket, bytes)?
+}
+
+pub fn http_send_text(connection: HttpConnection, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(connection.socket, std.bytes.of_str(text))?
+}
+
+// One chunk of a chunked body. Empty bytes are the terminator and
+// go through http_finish_chunked_body instead, so an accidental
+// empty chunk cannot end a body early.
+pub fn http_send_chunk(connection: HttpConnection, bytes: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    if bytes.is_empty() {
+        return
+    }
+    http_send_text(connection, "${hex_count(bytes.len())}\r\n")?
+    http_send(connection, bytes)?
+    http_send_text(connection, "\r\n")?
+}
+
+pub fn http_finish_chunked_body(connection: HttpConnection) needs { std.sys.Net } fails { std.sys.IoError } {
+    http_send_text(connection, "0\r\n\r\n")?
+}
+
+// Read a whole small body as text, capped. For control messages
+// (index text, lists, batch replies); blobs never come through
+// here. .None when the body exceeds the cap or is not UTF-8.
+pub fn http_read_body_text(mut connection: HttpConnection, message: HttpMessage, is_response: bool, largest_bytes: u64) -> Option<str> needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let reader = http_body_reader(message, is_response)
+    let body: Vec<u8> = []
+    while true {
+        let chunk = http_read_body_chunk(mut connection, mut reader)?
+        if chunk.is_empty() {
+            break
+        }
+        body.push_bytes(chunk)
+        if body.len() > largest_bytes {
+            return .None
+        }
+    }
+    let decoded = try std.text.from_utf8(body)
+    if decoded is .Ok(text) {
+        return .Some(text)
+    }
+    .None
+}
+
+test "hex count roundtrip" {
+    assert hex_count(0) == "0"
+    assert hex_count(255) == "ff"
+    assert hex_count(65536) == "10000"
+    assert parse_hex_count("ff") is .Some(255)
+    assert parse_hex_count("10000") is .Some(65536)
+    assert parse_hex_count("1a;ext=1") is .Some(26)
+    assert parse_hex_count("zz").is_none()
+    assert parse_hex_count("").is_none()
+}
+
+test "lowercased and trimmed" {
+    assert lowercased("Content-Length") == "content-length"
+    assert trimmed("  chunked \t") == "chunked"
+    assert trimmed("") == ""
+}

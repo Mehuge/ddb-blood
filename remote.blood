@@ -1,0 +1,816 @@
+namespace ddb_blood
+
+// Remote client: a DEST of http://host:port/ instead of a local
+// directory.
+//
+// Protocol negotiation, the halfway house agreed 2026-12-30: a
+// Blood server speaks only v2 (/v2/... endpoints); a Node ddb
+// server speaks only v1 (its original endpoints, unversioned).
+// This client speaks both. It probes for v2 first -- a login
+// attempt when an access key was given, an unauthenticated probe
+// otherwise -- and falls back to v1 loudly (a warning on stderr
+// every run) when the server is Node's. --require-v2 turns that
+// fallback into an error, for scripted backups where nobody reads
+// stderr. A Node client cannot talk to a Blood server; that is
+// the accepted cost, and migration is clients first (they still
+// work against a Node server), then the server.
+//
+// HTTP only, no TLS yet: trusted networks only. The access key
+// and token cross the wire in clear, exactly as with Node ddb
+// over http.
+
+pub struct RemoteDestination {
+    pub host: str
+    pub port: u16
+    pub display: str
+}
+
+pub fn is_remote_destination(destination: str) -> bool {
+    destination.starts_with("http://") || destination.starts_with("https://")
+}
+
+// Parse http://host[:port][/]. .None for anything else, including
+// https (refused cleanly rather than silently downgraded) and a
+// path, which neither protocol uses.
+pub fn parse_remote_destination(destination: str) -> Option<RemoteDestination> {
+    if !destination.starts_with("http://") {
+        return .None
+    }
+    let authority = destination[7..destination.len()].clone()
+    if authority.ends_with("/") {
+        authority = authority[0..authority.len() - 1].clone()
+    }
+    if authority.is_empty() || authority.contains("/") || authority.contains(" ") {
+        return .None
+    }
+    let host = authority.clone()
+    let port: u64 = 4444
+    if authority.starts_with("[") {
+        // IPv6 literal: [::1] or [::1]:4444
+        let close_at = authority.find("]") ?? authority.len()
+        if close_at >= authority.len() {
+            return .None
+        }
+        host = authority[1..close_at].clone()
+        if authority.len() > close_at + 1 {
+            if authority[close_at + 1..close_at + 2] != ":" {
+                return .None
+            }
+            let .Some(parsed_port) = parse_count(authority[close_at + 2..authority.len()]) else { return .None }
+            port = parsed_port
+        }
+    }
+    if !authority.starts_with("[") {
+        let colon_at = authority.find(":") ?? authority.len()
+        if colon_at < authority.len() {
+            host = authority[0..colon_at].clone()
+            let .Some(parsed_port) = parse_count(authority[colon_at + 1..authority.len()]) else { return .None }
+            port = parsed_port
+        }
+    }
+    if host.is_empty() || port == 0 || port > 65535 {
+        return .None
+    }
+    .Some(RemoteDestination { host: host, port: port.to_u16(), display: destination.clone() })
+}
+
+// Percent-encode one path segment (set names, stamps). Unreserved
+// characters pass through; everything else becomes %XX so a set
+// name with a space or worse cannot reshape the request path.
+pub fn url_segment(text: str) -> str {
+    let encoded = ""
+    for byte_index in 0..text.len() {
+        let byte = text.byte(byte_index)
+        let unreserved = byte >= 65 && byte <= 90 || byte >= 97 && byte <= 122 || byte >= 48 && byte <= 57 || byte == 45 || byte == 46 || byte == 95 || byte == 126
+        if unreserved {
+            encoded.push_byte(byte & 127)
+            continue
+        }
+        encoded.push("%")
+        encoded.push(hex_pair(byte))
+    }
+    encoded
+}
+
+pub struct RemoteSession {
+    pub destination: RemoteDestination
+    // 1 for Node's protocol, 2 for Blood's.
+    pub protocol: u64
+    pub token: str
+}
+
+pub struct RemoteReply {
+    pub status: u64
+    pub reason: str
+    pub headers: Map<str, str>
+    pub body: str
+}
+
+// One small request, whole reply as text (capped). Blob transfers
+// use the streaming helpers below, never this.
+pub fn remote_request(session: RemoteSession, method: str, path: str, body: Option<str>) -> Option<RemoteReply> needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let .Some(connection) = http_connect(session.destination.host, session.destination.port) else { return .None }
+    defer http_close(move connection)
+    let request_text = "$method $path HTTP/1.1\r\nHost: ${session.destination.host}\r\nConnection: close\r\n"
+    if !session.token.is_empty() {
+        request_text.push("Authorization: token ${session.token}\r\n")
+    }
+    if body is .Some(body_text) {
+        request_text.push("Content-Type: text/plain\r\nContent-Length: ${body_text.len()}\r\n")
+    }
+    request_text.push("\r\n")
+    http_send_text(connection, request_text)?
+    if body is .Some(body_text) {
+        http_send_text(connection, body_text)?
+    }
+    let .Some(message) = http_read_message(mut connection, true)? else { return .None }
+    let reply_body = http_read_body_text(mut connection, message, true, 268435456)?
+    let .Some(body_text) = reply_body else { return .None }
+    .Some(RemoteReply { status: message.status, reason: message.reason, headers: message.headers, body: body_text })
+}
+
+// Decide v1 or v2 and log in. .None after printing why.
+pub fn connect_remote(options: Options) -> Option<RemoteSession> needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let .Some(destination) = parse_remote_destination(options.destination) else {
+        if options.destination.starts_with("https://") {
+            std.sys.Stdio.eprintln("error: https destinations are not supported yet (HTTP only, trusted networks); use http://host:port/")
+            return .None
+        }
+        std.sys.Stdio.eprintln("error: cannot parse remote destination ${options.destination} (want http://host:port/)")
+        return .None
+    }
+    let session = RemoteSession { destination: destination.clone(), protocol: 2, token: "" }
+    if !options.access_key.is_empty() {
+        // A v2 login attempt doubles as the probe: a Blood server
+        // answers 200 with the token in the body. Anything else
+        // might be a Node server (which answers 403 for unknown
+        // endpoints when its auth is on, 400 when it is off) or a
+        // Blood server rejecting the key, so the v1 login decides:
+        // if that succeeds it was Node; if it also fails, the key
+        // is wrong for whichever server this is.
+        let reply = remote_request(session, "POST", "/v2/login", .Some(options.access_key.clone()))?
+        if reply is .Some(login_reply) && login_reply.status == 200 {
+            session.token = trimmed(login_reply.body)
+            return .Some(session)
+        }
+        if options.require_v2 {
+            std.sys.Stdio.eprintln("error: could not establish a v2 session with ${destination.display} (--require-v2 given; wrong access key, or it is a Node v1 server)")
+            return .None
+        }
+        return connect_remote_v1(options, move destination)?
+    }
+    // No key: probe only. A Blood server answers 401 with its
+    // protocol version and nothing else; that is the one
+    // unauthenticated response it ever gives.
+    let reply = remote_request(session, "GET", "/v2/probe", .None)?
+    if reply is .Some(probe_reply) {
+        if probe_reply.status == 401 {
+            std.sys.Stdio.eprintln("error: ${destination.display} is a Blood (v2) server and requires --access-key")
+            return .None
+        }
+        if probe_reply.status == 403 {
+            // A Node server with auth on answers 403 to unknown
+            // endpoints; either way a key is required.
+            std.sys.Stdio.eprintln("error: ${destination.display} requires --access-key")
+            return .None
+        }
+        if probe_reply.status == 200 {
+            std.sys.Stdio.eprintln("error: ${destination.display} answered a v2 probe without authentication; refusing")
+            return .None
+        }
+    }
+    connect_remote_v1(options, move destination)?
+}
+
+priv fn connect_remote_v1(options: Options, move destination: RemoteDestination) -> Option<RemoteSession> needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if options.require_v2 {
+        std.sys.Stdio.eprintln("error: ${destination.display} does not speak v2 (--require-v2 given, not falling back to the Node v1 protocol)")
+        return .None
+    }
+    std.sys.Stdio.eprintln("warning: ${destination.display} is a Node ddb (v1) server; using the v1 protocol with its limits (no remote cat/rm, clean deletes immediately, uploads not hash-checked by the server)")
+    let session = RemoteSession { destination: destination.clone(), protocol: 1, token: "" }
+    if options.access_key.is_empty() {
+        return .Some(session)
+    }
+    // Node login: POST the access key, token comes back in the
+    // status reason phrase. Never printed or logged here.
+    let reply = remote_request(session, "POST", "/auth/login", .Some(options.access_key.clone()))?
+    let .Some(login_reply) = reply else {
+        std.sys.Stdio.eprintln("error: cannot reach ${session.destination.display}")
+        return .None
+    }
+    if login_reply.status != 200 {
+        std.sys.Stdio.eprintln("error: access denied by ${session.destination.display} (wrong access key, or the server has no auth.json and wants no key)")
+        return .None
+    }
+    session.token = login_reply.reason.clone()
+    .Some(session)
+}
+
+pub fn remote_logout(session: RemoteSession) needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if session.token.is_empty() {
+        return
+    }
+    if session.protocol == 2 {
+        let _ = remote_request(session, "POST", "/v2/logout", .None)?
+        return
+    }
+    let _ = remote_request(session, "GET", "/auth/logout", .None)?
+}
+
+// Dispatch one remote command. Stage 1 speaks v1; v2 commands
+// arrive with the v2 server.
+pub fn remote_command(options: Options) -> u8 needs { std.sys.Fs, std.sys.FsSys, OwnershipSys, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    let .Some(session) = connect_remote(options)? else { return 1 }
+    let exit_code: u8 = 1
+    if session.protocol == 2 {
+        exit_code = remote_command_v2(options, session)
+    }
+    if session.protocol == 1 {
+        exit_code = remote_command_v1(options, session)?
+    }
+    remote_logout(session)?
+    exit_code
+}
+
+priv fn remote_command_v1(options: Options, session: RemoteSession) -> u8 needs { std.sys.Fs, std.sys.FsSys, OwnershipSys, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    if options.command == "backup" {
+        return remote_backup_v1(options, session)?
+    }
+    if options.command == "restore" {
+        return remote_restore_v1(options, session)?
+    }
+    if options.command == "list" {
+        return remote_list_v1(options, session)?
+    }
+    if options.command == "verify" {
+        return remote_verify_v1(options, session)?
+    }
+    if options.command == "clean" {
+        return remote_clean_v1(options, session)?
+    }
+    if options.command == "cat" || options.command == "rm" {
+        // Node's server has no cat/rm endpoints and its client
+        // crashes after login trying; refuse cleanly instead.
+        std.sys.Stdio.eprintln("error: ${options.command} is not supported by a Node ddb (v1) server; it needs a Blood (v2) server or a local destination")
+        return 1
+    }
+    std.sys.Stdio.eprintln(usage())
+    2
+}
+
+// ---- v1 backup ----
+
+pub struct RemoteBackupRun {
+    pub session: RemoteSession
+    pub source_dir: str
+    pub set_name: str
+    pub filter_rules: Vec<FilterRule>
+    pub deep_scan: bool
+    pub verbose: bool
+    pub terse: bool
+    pub check_hash: bool
+    pub has_previous_backup: bool
+    pub previous_backup_time: str
+    pub previous_entries: Map<str, Entry>
+    pub unique_suffix: str
+}
+
+// The previous instance's entries, for hash reuse and indicators,
+// from Node's /restore/get (which returns SOURCE plus entry
+// lines). No previous backup is a 503 there, not an error here.
+priv fn remote_previous_entries(session: RemoteSession, set_name: str, source_dir: str) -> (bool, str, Map<str, Entry>) needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let entries: Map<str, Entry> = Map.new()
+    let reply = remote_request(session, "POST", "/restore/get/${url_segment(set_name)}/current", .Some("{\"filters\":[]}"))?
+    let .Some(index_reply) = reply else { return (false, "", entries) }
+    if index_reply.status != 200 {
+        return (false, "", entries)
+    }
+    let index = parse_index_text(index_reply.body)?
+    if normalized_path(index.source_root) != normalized_path(source_dir) {
+        return (true, "", entries)
+    }
+    for entry in index.entries {
+        entries.insert("${entry.kind}:${entry.path}", entry.clone())
+    }
+    // Previous backup time is unknown over v1 (current has no
+    // stamp); an empty time makes the mtime guard in
+    // file_unchanged_since_previous_backup compare against "",
+    // which every ISO mtime exceeds... so reuse would never
+    // happen. Use a far-future sentinel instead: reuse then rests
+    // on size/ctime/mtime matching exactly, as locally.
+    (true, "9999-12-31T23:59:59.999Z", entries)
+}
+
+priv fn remote_backup_v1(options: Options, session: RemoteSession) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    let set_name = set_name_or_default(options)
+    if !is_safe_instance_name(set_name) {
+        std.sys.Stdio.eprintln("error: unsafe set name $set_name")
+        return 2
+    }
+    let started_at = std.sys.Clock.now()
+    let (has_previous_backup, previous_backup_time, previous_entries) = remote_previous_entries(session, set_name, options.source_dir)?
+    let create_reply = remote_request(session, "GET", "/backup/create/${url_segment(set_name)}", .None)?
+    let .Some(created) = create_reply else {
+        std.sys.Stdio.eprintln("error: cannot reach ${session.destination.display}")
+        return 1
+    }
+    if created.status != 200 {
+        std.sys.Stdio.eprintln("error: server refused to start backup for set $set_name (${created.status} ${created.reason})")
+        return 1
+    }
+    let run = RemoteBackupRun {
+        session: session.clone(),
+        source_dir: options.source_dir.clone(),
+        set_name: set_name.clone(),
+        filter_rules: options.filter_rules.clone(),
+        deep_scan: options.deep_scan,
+        verbose: options.verbose,
+        terse: options.terse,
+        check_hash: options.check_hash,
+        has_previous_backup: has_previous_backup,
+        previous_backup_time: previous_backup_time,
+        previous_entries: previous_entries,
+        unique_suffix: instance_stamp(std.sys.Clock.wall()),
+    }
+    if !options.terse {
+        std.sys.Stdio.eprintln("Backing up ${options.source_dir} to ${session.destination.display} (set $set_name, v1)...")
+    }
+    let source_reply = remote_request(session, "POST", "/backup/log/${url_segment(set_name)}/source", .Some(std.json.encode(options.source_dir)))?
+    if !reply_ok(source_reply) {
+        std.sys.Stdio.eprintln("error: server refused the backup source entry")
+        return 1
+    }
+    let stats = new_stats()
+    remote_walk_v1(options.source_dir, "", mut run, mut stats)?
+    let elapsed_ms = (std.sys.Clock.now() - started_at) / 1000000
+    let finish_reply = remote_request(session, "POST", "/backup/finish/${url_segment(set_name)}", .Some("OK ${stats_json(stats, elapsed_ms)}"))?
+    if !reply_ok(finish_reply) {
+        std.sys.Stdio.eprintln("error: server refused to finish the backup")
+        return 1
+    }
+    let stamp = instance_stamp(std.sys.Clock.wall())
+    let complete_reply = remote_request(session, "GET", "/backup/complete/${url_segment(set_name)}/$stamp", .None)?
+    if !reply_ok(complete_reply) {
+        std.sys.Stdio.eprintln("error: server refused to complete the backup")
+        return 1
+    }
+    std.sys.Stdio.write_out("Backup $set_name complete. ${stats.files} files, ${stats.folders} folders, stored ${stats.stored_files} new blobs, skipped ${stats.skipped}.\n")?
+    0
+}
+
+pub fn reply_ok(reply: Option<RemoteReply>) -> bool {
+    let .Some(actual) = reply else { return false }
+    actual.status == 200
+}
+
+priv fn remote_walk_v1(directory: str, relative_path: str, mut run: RemoteBackupRun, mut stats: Stats) needs { std.sys.Fs, std.sys.FsSys, std.sys.Net, std.sys.Dns, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    let directory_stat = std.sys.Fs.stat(directory)?
+    stats.folders += 1
+    let directory_mtime = iso_millis(directory_stat.modified)
+    let directory_owner = recorded_owner(directory)?
+    remote_send_entry_v1(run, Entry {
+        kind: "D",
+        uid: directory_owner.uid,
+        gid: directory_owner.gid,
+        mode: octal(directory_stat.mode.to_u64()),
+        ctime: iso_millis(directory_stat.changed),
+        mtime: directory_mtime.clone(),
+        size: 0,
+        hash: "-",
+        variant: 0,
+        path: relative_path.clone(),
+    })?
+    if run.verbose {
+        let modified_indicator = directory_modified_indicator(run.has_previous_backup, run.previous_entries.lookup("D:$relative_path"), directory_mtime, run.previous_backup_time)
+        std.sys.Stdio.write_out("$modified_indicator- ${join_path(run.source_dir, relative_path)}\n")?
+    }
+    let directory_entries = std.sys.Fs.list(directory)?
+    directory_entries.sort_by { left, right => std.text.cmp(left.name, right.name) }
+    for directory_entry in directory_entries {
+        let child_relative_path = join_path(relative_path, directory_entry.name)
+        let child_path = join_path(directory, directory_entry.name)
+        if path_is_ignored(child_relative_path, directory_entry.kind == .Dir, run.filter_rules) {
+            stats.skipped += 1
+            if run.deep_scan && directory_entry.kind == .Dir {
+                remote_scan_excluded_v1(child_path, child_relative_path, mut run, mut stats)?
+            }
+            continue
+        }
+        if directory_entry.kind == .Dir {
+            remote_walk_v1(child_path, child_relative_path, mut run, mut stats)?
+            continue
+        }
+        if directory_entry.kind == .File {
+            remote_backup_file_v1(child_path, child_relative_path, mut run, mut stats)?
+            continue
+        }
+        stats.skipped += 1
+    }
+}
+
+priv fn remote_scan_excluded_v1(directory: str, relative_path: str, mut run: RemoteBackupRun, mut stats: Stats) needs { std.sys.Fs, std.sys.FsSys, std.sys.Net, std.sys.Dns, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    let directory_entries = std.sys.Fs.list(directory)?
+    directory_entries.sort_by { left, right => std.text.cmp(left.name, right.name) }
+    for directory_entry in directory_entries {
+        if directory_entry.kind != .Dir {
+            continue
+        }
+        let child_relative_path = join_path(relative_path, directory_entry.name)
+        let child_path = join_path(directory, directory_entry.name)
+        if path_is_ignored(child_relative_path, true, run.filter_rules) {
+            stats.skipped += 1
+            remote_scan_excluded_v1(child_path, child_relative_path, mut run, mut stats)?
+            continue
+        }
+        remote_walk_v1(child_path, child_relative_path, mut run, mut stats)?
+    }
+}
+
+priv fn remote_backup_file_v1(file_path: str, relative_path: str, mut run: RemoteBackupRun, mut stats: Stats) needs { std.sys.Fs, std.sys.FsSys, std.sys.Net, std.sys.Dns, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    let file_stat = std.sys.Fs.stat(file_path)?
+    let file_size = file_stat.len
+    let file_ctime = iso_millis(file_stat.changed)
+    let file_mtime = iso_millis(file_stat.modified)
+    let previous_entry = run.previous_entries.lookup("F:$relative_path")
+    let content_hash = ""
+    let newly_stored = false
+    if hash_reused_from_previous_backup(previous_entry, file_size, file_ctime, file_mtime, run.previous_backup_time, run.check_hash) is .Some(reused_hash) {
+        content_hash = reused_hash
+        // Self-heal a missing blob, as locally: has-check, and
+        // upload what is actually there now if it is gone.
+        if !remote_has_blob_v1(run.session, content_hash, file_size)? {
+            content_hash = hash_file(file_path, file_size, default_chunk_size)?
+            newly_stored = remote_put_blob_v1(run.session, file_path, content_hash, file_size)?
+        }
+    }
+    if content_hash.is_empty() {
+        content_hash = hash_file(file_path, file_size, default_chunk_size)?
+        if !remote_has_blob_v1(run.session, content_hash, file_size)? {
+            newly_stored = remote_put_blob_v1(run.session, file_path, content_hash, file_size)?
+        }
+    }
+    stats.files += 1
+    stats.bytes += file_size
+    if newly_stored {
+        stats.stored_files += 1
+        stats.stored_bytes += file_size
+    }
+    let file_owner = recorded_owner(file_path)?
+    remote_send_entry_v1(run, Entry {
+        kind: "F",
+        uid: file_owner.uid,
+        gid: file_owner.gid,
+        mode: octal(file_stat.mode.to_u64()),
+        ctime: file_ctime.clone(),
+        mtime: file_mtime.clone(),
+        size: file_size,
+        hash: content_hash,
+        variant: 0,
+        path: relative_path.clone(),
+    })?
+    if run.verbose || run.terse {
+        let modified_indicator = file_modified_indicator(previous_entry, file_size, file_ctime, file_mtime, run.previous_backup_time, run.check_hash)
+        let stored_indicator = stored_indicator(modified_indicator, newly_stored)
+        if run.verbose || newly_stored {
+            std.sys.Stdio.write_out("$modified_indicator$stored_indicator ${join_path(run.source_dir, relative_path)}\n")?
+        }
+    }
+}
+
+// One index entry as JSON, the shape Node's writeEntry expects:
+// mode as an octal string, uid/gid numbers or empty strings.
+priv fn remote_send_entry_v1(run: RemoteBackupRun, entry: Entry) needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let uid_json = "\"\""
+    if !entry.uid.is_empty() {
+        uid_json = entry.uid.clone()
+    }
+    let gid_json = "\"\""
+    if !entry.gid.is_empty() {
+        gid_json = entry.gid.clone()
+    }
+    let entry_json = "{\"type\":${std.json.encode(entry.kind)},\"uid\":$uid_json,\"gid\":$gid_json,\"mode\":${std.json.encode(entry.mode)},\"ctime\":${std.json.encode(entry.ctime)},\"mtime\":${std.json.encode(entry.mtime)},\"size\":${entry.size},\"hash\":${std.json.encode(entry.hash)},\"variant\":${entry.variant},\"path\":${std.json.encode(entry.path)}}"
+    let reply = remote_request(run.session, "POST", "/backup/log/${url_segment(run.set_name)}/entry", .Some(entry_json))?
+    if !reply_ok(reply) {
+        std.sys.Stdio.eprintln("error: server refused index entry for ${entry.path}")
+        fail std.Malformed { at: 0 }
+    }
+}
+
+priv fn remote_has_blob_v1(session: RemoteSession, hash: str, size: u64) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let reply = remote_request(session, "GET", "/fs/has/$hash.0.$size", .None)?
+    let .Some(has_reply) = reply else { return false }
+    has_reply.status == 200
+}
+
+// Upload one blob, deflating in chunks straight onto the socket
+// as a chunked body, hashing again as we go. Node's server stores
+// whatever arrives at the final blob path without checking, so a
+// source that changes mid-upload can poison that hash on a v1
+// server; we detect it and fail the backup, and a rerun with
+// --check-hash rewrites the blob. (v2 checks server-side.)
+priv fn remote_put_blob_v1(session: RemoteSession, file_path: str, hash: str, size: u64) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let .Some(connection) = http_connect(session.destination.host, session.destination.port) else {
+        std.sys.Stdio.eprintln("error: cannot reach ${session.destination.display}")
+        fail std.Malformed { at: 0 }
+    }
+    defer http_close(move connection)
+    let request_text = "POST /fs/put/$hash/$size HTTP/1.1\r\nHost: ${session.destination.host}\r\nConnection: close\r\nTransfer-Encoding: chunked\r\nContent-Type: application/octet-stream\r\n"
+    if !session.token.is_empty() {
+        request_text.push("Authorization: token ${session.token}\r\n")
+    }
+    request_text.push("\r\n")
+    http_send_text(connection, request_text)?
+    let written_hash = deflate_file_to_connection(file_path, size, connection)?
+    http_finish_chunked_body(connection)?
+    let .Some(message) = http_read_message(mut connection, true)? else {
+        std.sys.Stdio.eprintln("error: no reply uploading blob $hash")
+        fail std.Malformed { at: 0 }
+    }
+    let _ = http_read_body_text(mut connection, message, true, 1048576)?
+    if message.status != 200 {
+        std.sys.Stdio.eprintln("error: server refused blob $hash (${message.status})")
+        fail std.Malformed { at: 0 }
+    }
+    if written_hash != hash {
+        std.sys.Stdio.eprintln("error: $file_path changed while uploading; backup failed (rerun with --check-hash to repair the blob on the v1 server)")
+        fail std.Malformed { at: 0 }
+    }
+    true
+}
+
+// Deflate a file onto a connection in gzip-member chunks,
+// returning the hash of what was read. Shared by v1 put and v2
+// batch put framing.
+pub fn deflate_file_to_connection(file_path: str, size: u64, connection: HttpConnection) -> str needs { std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
+    let source_file = std.sys.Fs.open(file_path, .Read)?
+    defer std.sys.Fs.close_quiet(move source_file)
+    let hasher = std.crypto.Sha256.new()
+    if size == 0 {
+        http_send_chunk(connection, std.compress.gzip.compress([]))?
+    }
+    let offset: u64 = 0
+    while offset < size {
+        let length = chunk_length(size, offset, default_chunk_size)
+        let chunk = std.sys.Fs.read_exact_at(source_file, offset, length)?
+        hasher.update(chunk)
+        http_send_chunk(connection, std.compress.gzip.compress(chunk))?
+        offset += length
+    }
+    digest_hex(hasher.finish())
+}
+
+// ---- v1 restore / list / verify / clean ----
+
+priv fn remote_fetch_index_v1(session: RemoteSession, set_name: str, when: str, filter_rules: Vec<FilterRule>) -> Option<Index> needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let filters_json = "{\"filters\":["
+    let first = true
+    for rule in filter_rules {
+        if !first {
+            filters_json.push(",")
+        }
+        first = false
+        let sign = "-"
+        if rule.include {
+            sign = "+"
+        }
+        filters_json.push(std.json.encode("$sign${rule.pattern}"))
+    }
+    filters_json.push("]}")
+    let reply = remote_request(session, "POST", "/restore/get/${url_segment(set_name)}/${url_segment(when)}", .Some(filters_json))?
+    let .Some(index_reply) = reply else { return .None }
+    if index_reply.status != 200 {
+        std.sys.Stdio.eprintln("error: no backup instance $set_name.$when on ${session.destination.display} (${index_reply.status})")
+        return .None
+    }
+    .Some(parse_index_text(index_reply.body)?)
+}
+
+// Download one blob to a local temp file, streaming. The caller
+// inflates and hash-checks it exactly as a local blob, so a
+// corrupt or truncated download is caught before it lands.
+pub fn remote_download_blob(session: RemoteSession, path: str, temp_path: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let .Some(connection) = http_connect(session.destination.host, session.destination.port) else { return false }
+    defer http_close(move connection)
+    let request_text = "GET $path HTTP/1.1\r\nHost: ${session.destination.host}\r\nConnection: close\r\n"
+    if !session.token.is_empty() {
+        request_text.push("Authorization: token ${session.token}\r\n")
+    }
+    request_text.push("\r\n")
+    http_send_text(connection, request_text)?
+    let .Some(message) = http_read_message(mut connection, true)? else { return false }
+    if message.status != 200 {
+        let _ = http_read_body_text(mut connection, message, true, 1048576)?
+        return false
+    }
+    let reader = http_body_reader(message, true)
+    let temp_file = std.sys.Fs.open(temp_path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move temp_file)
+    download_body_to_file(mut connection, mut reader, temp_file)?
+}
+
+priv fn download_body_to_file(mut connection: HttpConnection, mut reader: HttpBodyReader, temp_file: std.os.Fd) -> bool needs { std.sys.Fs, std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    while true {
+        let chunk = http_read_body_chunk(mut connection, mut reader)?
+        if chunk.is_empty() {
+            return true
+        }
+        std.sys.Fs.write_all(temp_file, chunk)?
+    }
+    true
+}
+
+priv fn remote_restore_v1(options: Options, session: RemoteSession) -> u8 needs { std.sys.Fs, std.sys.FsSys, OwnershipSys, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let set_name = set_name_or_default(options)
+    let when = when_or_current(options)
+    if options.output_dir.is_empty() && !options.force {
+        std.sys.Stdio.eprintln("error: cowardly refusing to restore backup over source, use either --output or --force")
+        return 1
+    }
+    let .Some(index) = remote_fetch_index_v1(session, set_name, when, options.filter_rules)? else { return 1 }
+    remote_restore_index(options, session, index, "/fs/get/")?
+}
+
+// Shared remote restore loop for v1 and v2: blob_path_prefix is
+// "/fs/get/" (v1, hash.0.size appended) or "/v2/blob/" (hash/size).
+pub fn remote_restore_index(options: Options, session: RemoteSession, index: Index, blob_path_prefix: str) -> u8 needs { std.sys.Fs, std.sys.FsSys, OwnershipSys, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let .Some(output_root) = restore_output_root(options.output_dir, index.source_root, options.force) else {
+        std.sys.Stdio.eprintln("error: missing root (corrupt instance?) use --output to override")
+        return 1
+    }
+    std.sys.Fs.make_dir_all(output_root)?
+    let unique_suffix = instance_stamp(std.sys.Clock.wall())
+    let restored_count: u64 = 0
+    let unchanged_count: u64 = 0
+    let corrupt_count: u64 = 0
+    let directory_entries: Vec<Entry> = []
+    for entry in index.entries {
+        if path_is_ignored(entry.path, entry.kind == "D", options.filter_rules) {
+            continue
+        }
+        let target_path = join_path(output_root, entry.path)
+        if entry.kind == "D" {
+            if options.verbose {
+                std.sys.Stdio.write_out("$target_path\n")?
+            }
+            std.sys.Fs.make_dir_all(target_path)?
+            directory_entries.push(entry.clone())
+            continue
+        }
+        // Skip unchanged, as locally: same size and hash already
+        // on disk means no download at all.
+        if std.sys.Fs.exists(target_path)? {
+            let existing_stat = std.sys.Fs.stat(target_path)?
+            if existing_stat.len == entry.size && hash_file(target_path, entry.size, default_chunk_size)? == entry.hash {
+                apply_entry_ownership_mode_and_mtime(target_path, entry, false)?
+                std.sys.Stdio.write_out("$target_path not changed\n")?
+                unchanged_count += 1
+                continue
+            }
+        }
+        if options.verbose {
+            std.sys.Stdio.write_out("$target_path\n")?
+        }
+        let parent = parent_path(entry.path)
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(join_path(output_root, parent))?
+        }
+        let blob_temp_path = "$target_path.ddb-blob-$unique_suffix"
+        let partial_path = "$target_path.ddb-partial-$unique_suffix"
+        let blob_path = "$blob_path_prefix${entry.hash}.0.${entry.size}"
+        if blob_path_prefix == "/v2/blob/" {
+            blob_path = "$blob_path_prefix${entry.hash}/${entry.size}"
+        }
+        let downloaded = remote_download_blob(session, blob_path, blob_temp_path)?
+        let outcome = BlobOutcome.Corrupt
+        if downloaded {
+            outcome = inflate_blob_to(blob_temp_path, entry.hash, entry.size, default_chunk_size, partial_path)?
+        }
+        if std.sys.Fs.exists(blob_temp_path)? {
+            std.sys.Fs.remove(blob_temp_path)?
+        }
+        if outcome is .Good {
+            std.sys.Fs.rename(partial_path, target_path)?
+            apply_entry_ownership_mode_and_mtime(target_path, entry, false)?
+            restored_count += 1
+            continue
+        }
+        if std.sys.Fs.exists(partial_path)? {
+            std.sys.Fs.remove(partial_path)?
+        }
+        std.sys.Stdio.eprintln("CORRUPT ${entry.hash} ${entry.path}")
+        corrupt_count += 1
+    }
+    let directories_remaining = directory_entries.len()
+    while directories_remaining > 0 {
+        directories_remaining -= 1
+        let directory_entry = directory_entries[directories_remaining]
+        apply_entry_ownership_mode_and_mtime(join_path(output_root, directory_entry.path), directory_entry, true)?
+    }
+    std.sys.Stdio.write_out("Restored $restored_count files to $output_root, $unchanged_count unchanged, $corrupt_count corrupt.\n")?
+    if corrupt_count > 0 {
+        return 1
+    }
+    0
+}
+
+priv fn remote_list_v1(options: Options, session: RemoteSession) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let path = "/list"
+    if options.set_name is .Some(set_name) {
+        path.push("/${url_segment(set_name)}")
+        if options.when is .Some(when) {
+            path.push("/${url_segment(when)}")
+        }
+    }
+    if options.set_name.is_none() && options.when is .Some(when) {
+        // Node's list has no all-sets-at-a-when; it would read the
+        // when as a set name. Refuse rather than mislead.
+        std.sys.Stdio.eprintln("error: list --when without --set-name is not supported by a Node ddb (v1) server")
+        return 1
+    }
+    let reply = remote_request(session, "GET", path, .None)?
+    let .Some(list_reply) = reply else {
+        std.sys.Stdio.eprintln("error: cannot reach ${session.destination.display}")
+        return 1
+    }
+    if list_reply.status != 200 {
+        std.sys.Stdio.eprintln("error: list failed (${list_reply.status} ${list_reply.reason})")
+        return 1
+    }
+    std.sys.Stdio.write_out(list_reply.body)?
+    0
+}
+
+priv fn remote_verify_v1(options: Options, session: RemoteSession) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let path = "/verify"
+    if options.set_name is .Some(set_name) {
+        path.push("/${url_segment(set_name)}")
+        path.push("/${url_segment(when_or_current(options))}")
+    }
+    if options.set_name.is_none() && options.when is .Some(_) {
+        std.sys.Stdio.eprintln("error: verify --when without --set-name is not supported by a Node ddb (v1) server (it silently ignores --when there)")
+        return 1
+    }
+    if options.verbose {
+        path.push("?verbose=1")
+    }
+    let reply = remote_request(session, "GET", path, .None)?
+    let .Some(verify_reply) = reply else {
+        std.sys.Stdio.eprintln("error: cannot reach ${session.destination.display}")
+        return 1
+    }
+    std.sys.Stdio.write_out(verify_reply.body)?
+    // Node always answers 200; damage shows in the text.
+    if verify_reply.body.contains("CORRUPT") || verify_reply.body.contains("DELETED") || verify_reply.body.contains("ERROR") {
+        return 1
+    }
+    0
+}
+
+priv fn remote_clean_v1(options: Options, session: RemoteSession) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    // Node's remote clean deletes immediately, whole store, no
+    // preview possible. Only --yes may trigger it; a preview
+    // request is refused rather than faked.
+    if !options.yes {
+        std.sys.Stdio.eprintln("error: clean against a Node ddb (v1) server deletes immediately with no preview; re-run with --yes if that is really what you want")
+        return 1
+    }
+    let reply = remote_request(session, "GET", "/fs/clean", .None)?
+    if !reply_ok(reply) {
+        std.sys.Stdio.eprintln("error: remote clean failed")
+        return 1
+    }
+    std.sys.Stdio.write_out("Remote clean complete (v1 server deleted orphaned blobs immediately).\n")?
+    0
+}
+
+test "parse remote destination" {
+    let .Some(parsed) = parse_remote_destination("http://backuphost:4444/") else { assert false }
+    assert parsed.host == "backuphost"
+    assert parsed.port == 4444
+    let .Some(defaulted) = parse_remote_destination("http://127.0.0.1") else { assert false }
+    assert defaulted.port == 4444
+    let .Some(ipv6) = parse_remote_destination("http://[::1]:5555/") else { assert false }
+    assert ipv6.host == "::1"
+    assert ipv6.port == 5555
+    assert parse_remote_destination("https://host:4443/").is_none()
+    assert parse_remote_destination("http://host:4444/path").is_none()
+    assert parse_remote_destination("/local/dir").is_none()
+    assert is_remote_destination("http://host/")
+    assert !is_remote_destination("/local/dir")
+}
+
+test "url segment encoding" {
+    assert url_segment("default") == "default"
+    assert url_segment("my set") == "my%20set"
+    assert url_segment("a/b") == "a%2fb"
+}
+
+// Stage 2 replaces this with the v2 client commands, alongside
+// the v2 server. Until then a v2 login can only succeed against a
+// server that does not exist yet, so this is unreachable in
+// practice; it fails loudly rather than pretending.
+priv fn remote_command_v2(options: Options, session: RemoteSession) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: ${session.destination.display} speaks v2, but this build has no v2 client commands yet")
+    1
+}
