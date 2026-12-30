@@ -360,6 +360,10 @@ blood build -o ddb
 python3 tests-cross/run_cross_tests.py --blood ./ddb --node "node /path/to/ddb/ddb.js"
 ```
 
+(On Windows, if the `node ...\ddb.js` form does not work, point
+`--node` at the Bun-bundled ddb executable instead — see
+tests-cross/README.md.)
+
 ## Known gaps vs Node ddb
 
 - Symlinks and special files are skipped (counted), as in Node ddb.

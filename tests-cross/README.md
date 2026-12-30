@@ -23,6 +23,14 @@ Windows:
 py tests-cross\run_cross_tests.py --blood .\ddb.exe --node "node C:\dev\ddb\ddb.js"
 ```
 
+On at least one Windows machine the `node ...\ddb.js` form does not
+work; pointing `--node` at the Bun-bundled ddb executable does
+(example path):
+
+```powershell
+py tests-cross\run_cross_tests.py --blood .\ddb.exe --node C:\dev\ddb\ddb.exe
+```
+
 The Node version needs its npm dependencies installed (`npm install`
 in the ddb checkout) or a built executable. Tree comparison (file
 lists, sizes, SHA-256) is done in the script, so no `diff` needed.
