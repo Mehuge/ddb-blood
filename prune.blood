@@ -65,7 +65,7 @@ pub enum CleanAction {
     KeepUnrecognised,
 }
 
-pub fn clean_action(blob: ScannedBlob, referenced: Map<str, bool>) -> CleanAction {
+pub fn get_clean_action(blob: ScannedBlob, referenced: Map<str, bool>) -> CleanAction {
     if !blob.well_formed {
         return .KeepUnrecognised
     }
@@ -100,7 +100,7 @@ pub fn clean_store_report(options: Options, mut report: str) -> u8 needs { std.s
     let orphan_count: u64 = 0
     let unrecognised_count: u64 = 0
     for blob in scanned {
-        match clean_action(blob, referenced) {
+        match get_clean_action(blob, referenced) {
             .KeepReferenced => (),
             .KeepUnrecognised => {
                 report.push("KEEP ${blob.key} (not a well-formed blob; left alone)\n")
@@ -221,7 +221,7 @@ pub fn newest_instance_for(instances: Vec<InstanceRef>, userid: str, set_name: s
 // logs at any depth. The root entry (empty path) is never
 // selected: an index without its root is not a backup of
 // anything.
-pub fn rm_pattern_matches(pattern: str, entry: Entry) -> bool {
+pub fn entry_matches_pattern(pattern: str, entry: Entry) -> bool {
     if entry.path.is_empty() {
         return false
     }
@@ -230,13 +230,13 @@ pub fn rm_pattern_matches(pattern: str, entry: Entry) -> bool {
 
 // The entries of an index that survive removing every entry any
 // pattern selects, and how many were removed.
-pub fn entries_after_rm(entries: Vec<Entry>, patterns: Vec<str>) -> (Vec<Entry>, u64) {
+pub fn remove_matching_entries(entries: Vec<Entry>, patterns: Vec<str>) -> (Vec<Entry>, u64) {
     let kept: Vec<Entry> = []
     let removed_count: u64 = 0
     for entry in entries {
         let selected = false
         for pattern in patterns {
-            if rm_pattern_matches(pattern, entry) {
+            if entry_matches_pattern(pattern, entry) {
                 selected = true
             }
         }
@@ -249,13 +249,13 @@ pub fn entries_after_rm(entries: Vec<Entry>, patterns: Vec<str>) -> (Vec<Entry>,
     (kept, removed_count)
 }
 
-// Index stats after an rm: files, bytes and folders recounted
-// from the surviving entries (Node ddb recounts files and bytes
+// Index stats recalculated from a set of entries: files, bytes
+// and folders recounted from the entries given (Node ddb recounts files and bytes
 // but leaves folders stale; recounting all three is the
 // consistent reading). skipped, backedUp and took describe the
 // original backup run and are preserved; an index with no stats
 // line gets zeroes for those.
-pub fn stats_after_rm(entries: Vec<Entry>, original: Option<IndexStats>) -> IndexStats {
+pub fn recalculate_index_stats(entries: Vec<Entry>, original: Option<IndexStats>) -> IndexStats {
     let file_count: u64 = 0
     let byte_count: u64 = 0
     let folder_count: u64 = 0
@@ -292,13 +292,13 @@ pub fn index_stats_json(stats: IndexStats) -> str {
     "{\"skipped\":${stats.skipped},\"folders\":${stats.folders},\"files\":${stats.files},\"bytes\":${stats.bytes},\"backedUp\":{\"files\":${stats.backedUp.files},\"bytes\":${stats.backedUp.bytes}},\"took\":${stats.took}}"
 }
 
-// The full text of a rewritten index, in the same shape backup
+// The full text of an index, in the same shape backup
 // writes: header, SOURCE (when the original recorded one),
 // entries, STATUS with recalculated stats. An index emptied by
 // rm is kept, with zero counts, rather than deleting the
 // instance: the backup happened, it just holds nothing now, and
 // deleting history is a bigger step than removing entries.
-pub fn rewritten_index_text(index: Index, kept_entries: Vec<Entry>) -> str {
+pub fn format_index_text(index: Index, kept_entries: Vec<Entry>) -> str {
     let index_text = "V2 type mode ctime mtime - size hash variant path\n"
     if !index.source_root.is_empty() {
         index_text.push("SOURCE ${index.source_root}\n")
@@ -306,7 +306,7 @@ pub fn rewritten_index_text(index: Index, kept_entries: Vec<Entry>) -> str {
     for entry in kept_entries {
         append_entry(mut index_text, entry)
     }
-    index_text.push("V2 STATUS OK ${index_stats_json(stats_after_rm(kept_entries, index.stats))}\n")
+    index_text.push("V2 STATUS OK ${index_stats_json(recalculate_index_stats(kept_entries, index.stats))}\n")
     index_text
 }
 
@@ -414,12 +414,12 @@ pub fn rm_entries_report(options: Options, only_userid: str, mut report: str) ->
         let index = read_index_instance(store.destination, instance)?
         for entry in index.entries {
             for pattern_index in 0..options.paths.len() {
-                if rm_pattern_matches(options.paths[pattern_index], entry) {
+                if entry_matches_pattern(options.paths[pattern_index], entry) {
                     pattern_matched[pattern_index] = true
                 }
             }
         }
-        let (kept_entries, removed_count) = entries_after_rm(index.entries, options.paths)
+        let (kept_entries, removed_count) = remove_matching_entries(index.entries, options.paths)
         total_removed += removed_count
         plans.push(RmPlan {
             instance: InstanceRef { userid: instance.userid.clone(), set_name: instance.set_name.clone(), when: instance.when.clone() },
@@ -444,7 +444,7 @@ pub fn rm_entries_report(options: Options, only_userid: str, mut report: str) ->
         for entry in plan.index.entries {
             let selected_entry = false
             for pattern in options.paths {
-                if rm_pattern_matches(pattern, entry) {
+                if entry_matches_pattern(pattern, entry) {
                     selected_entry = true
                 }
             }
@@ -469,7 +469,7 @@ pub fn rm_entries_report(options: Options, only_userid: str, mut report: str) ->
         if plan.removed_count == 0 {
             continue
         }
-        write_index_with_stamp_mtime(store.destination, plan.instance, plan.instance.when, rewritten_index_text(plan.index, plan.kept_entries), unique_suffix)?
+        write_index_with_stamp_mtime(store.destination, plan.instance, plan.instance.when, format_index_text(plan.index, plan.kept_entries), unique_suffix)?
         let already_listed = false
         for rewritten in rewritten_sets {
             if rewritten.set_name == plan.instance.set_name && rewritten.userid == plan.instance.userid {
@@ -516,15 +516,15 @@ test "clean action selection" {
     let referenced: Map<str, bool> = Map.new()
     let kept_hash = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899"
     referenced.insert(blob_key(kept_hash, 0, 42), true)
-    let referenced_blob = scanned_blob("aa/bb/ccddeeff00112233445566778899aabbccddeeff00112233445566778899.42")
-    assert clean_action(referenced_blob, referenced) is .KeepReferenced
-    let orphan_blob = scanned_blob("ff/ff/ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff.4")
-    assert clean_action(orphan_blob, referenced) is .RemoveOrphan
+    let referenced_blob = parse_scanned_blob("aa/bb/ccddeeff00112233445566778899aabbccddeeff00112233445566778899.42")
+    assert get_clean_action(referenced_blob, referenced) is .KeepReferenced
+    let orphan_blob = parse_scanned_blob("ff/ff/ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff.4")
+    assert get_clean_action(orphan_blob, referenced) is .RemoveOrphan
     // Same hash, different size: a different blob, still orphaned.
-    let wrong_size_blob = scanned_blob("aa/bb/ccddeeff00112233445566778899aabbccddeeff00112233445566778899.43")
-    assert clean_action(wrong_size_blob, referenced) is .RemoveOrphan
-    assert clean_action(scanned_blob("stray.txt"), referenced) is .KeepUnrecognised
-    assert clean_action(scanned_blob("aa/bb/ccddeeff.42.ddb-partial-123"), referenced) is .KeepUnrecognised
+    let wrong_size_blob = parse_scanned_blob("aa/bb/ccddeeff00112233445566778899aabbccddeeff00112233445566778899.43")
+    assert get_clean_action(wrong_size_blob, referenced) is .RemoveOrphan
+    assert get_clean_action(parse_scanned_blob("stray.txt"), referenced) is .KeepUnrecognised
+    assert get_clean_action(parse_scanned_blob("aa/bb/ccddeeff.42.ddb-partial-123"), referenced) is .KeepUnrecognised
 }
 
 test "rm instance selection" {
@@ -572,19 +572,19 @@ priv fn rm_test_entry(kind: str, path: str, size: u64) -> Entry {
 }
 
 test "rm pattern matching" {
-    assert rm_pattern_matches("sub/nested.txt", rm_test_entry("F", "sub/nested.txt", 7))
-    assert !rm_pattern_matches("sub/nested.txt", rm_test_entry("F", "sub/other.txt", 7))
+    assert entry_matches_pattern("sub/nested.txt", rm_test_entry("F", "sub/nested.txt", 7))
+    assert !entry_matches_pattern("sub/nested.txt", rm_test_entry("F", "sub/other.txt", 7))
     // A folder selects itself and its contents.
-    assert rm_pattern_matches("sub", rm_test_entry("D", "sub", 0))
-    assert rm_pattern_matches("sub", rm_test_entry("F", "sub/deep/x.txt", 7))
-    assert !rm_pattern_matches("sub", rm_test_entry("F", "subtle.txt", 7))
+    assert entry_matches_pattern("sub", rm_test_entry("D", "sub", 0))
+    assert entry_matches_pattern("sub", rm_test_entry("F", "sub/deep/x.txt", 7))
+    assert !entry_matches_pattern("sub", rm_test_entry("F", "subtle.txt", 7))
     // Globs work as in include/exclude.
-    assert rm_pattern_matches("**/*.log", rm_test_entry("F", "a/b/c.log", 7))
-    assert !rm_pattern_matches("*.log", rm_test_entry("F", "a/c.log", 7))
-    assert rm_pattern_matches("sub/**", rm_test_entry("F", "sub/x.txt", 7))
-    assert !rm_pattern_matches("sub/**", rm_test_entry("D", "sub", 0))
+    assert entry_matches_pattern("**/*.log", rm_test_entry("F", "a/b/c.log", 7))
+    assert !entry_matches_pattern("*.log", rm_test_entry("F", "a/c.log", 7))
+    assert entry_matches_pattern("sub/**", rm_test_entry("F", "sub/x.txt", 7))
+    assert !entry_matches_pattern("sub/**", rm_test_entry("D", "sub", 0))
     // The root entry is never removed, even by **.
-    assert !rm_pattern_matches("**", rm_test_entry("D", "", 0))
+    assert !entry_matches_pattern("**", rm_test_entry("D", "", 0))
 }
 
 test "rm entries and stats recalculation" {
@@ -595,7 +595,7 @@ test "rm entries and stats recalculation" {
         rm_test_entry("F", "sub/nested.txt", 7),
         rm_test_entry("F", "sub/other.log", 3),
     ]
-    let (kept, removed) = entries_after_rm(entries, ["sub/nested.txt", "**/*.log"])
+    let (kept, removed) = remove_matching_entries(entries, ["sub/nested.txt", "**/*.log"])
     assert removed == 2
     assert kept.len() == 3
     assert kept[1].path == "a.txt"
@@ -607,7 +607,7 @@ test "rm entries and stats recalculation" {
         backedUp: BackedUpStats { files: 3, bytes: 15 },
         took: 250,
     }
-    let stats = stats_after_rm(kept, .Some(original))
+    let stats = recalculate_index_stats(kept, .Some(original))
     assert stats.files == 1
     assert stats.bytes == 5
     // Folders recounted too, where Node leaves the stale count.
@@ -617,7 +617,7 @@ test "rm entries and stats recalculation" {
     assert stats.backedUp.bytes == 15
     assert stats.took == 250
     assert index_stats_json(stats) == "{\"skipped\":1,\"folders\":2,\"files\":1,\"bytes\":5,\"backedUp\":{\"files\":3,\"bytes\":15},\"took\":250}"
-    let no_original = stats_after_rm(kept, .None)
+    let no_original = recalculate_index_stats(kept, .None)
     assert no_original.skipped == 0
     assert no_original.took == 0
     assert no_original.files == 1
@@ -629,7 +629,7 @@ test "rewritten index text" {
         entries: [rm_test_entry("F", "a.txt", 5)],
         stats: .None,
     }
-    let text = rewritten_index_text(index, index.entries)
+    let text = format_index_text(index, index.entries)
     assert text.starts_with("V2 type mode ctime mtime - size hash variant path\nSOURCE /home/user/Documents\n")
     assert text.contains("\"a.txt\"\n")
     assert text.ends_with("V2 STATUS OK {\"skipped\":0,\"folders\":0,\"files\":1,\"bytes\":5,\"backedUp\":{\"files\":0,\"bytes\":0},\"took\":0}\n")

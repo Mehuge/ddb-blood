@@ -87,12 +87,12 @@ pub fn is_owner_id(text: str) -> bool {
     value <= 4294967295
 }
 
-// Whether chown has anything to do: the recorded owner differs
-// from who owns the target now. Skipping the already-correct case
-// keeps an ordinary same-user restore from calling chown at all,
-// so it cannot fail noisily on files the user already owns.
-pub fn chown_needed(recorded_uid: u32, recorded_gid: u32, current_owner: Owner) -> bool {
-    current_owner.uid != "$recorded_uid" || current_owner.gid != "$recorded_gid"
+// Whether two owners are the same uid/gid pair. Restore uses
+// this to skip the already-correct case, so an ordinary same-user
+// restore never calls chown at all and cannot fail noisily on
+// files the user already owns.
+pub fn same_owner(a: Owner, b: Owner) -> bool {
+    a.uid == b.uid && a.gid == b.gid
 }
 
 // Put a restored file or directory's ownership back, best-effort
@@ -111,7 +111,8 @@ pub fn apply_entry_ownership(path: str, entry: Entry) needs { std.sys.FsSys, Own
     }
     let .Some((recorded_uid, recorded_gid)) = get_entry_owner_ids(entry) else { return }
     let current_owner = try get_owner(path)
-    if current_owner is .Ok(owner) && !chown_needed(recorded_uid, recorded_gid, owner) {
+    let recorded_owner = Owner { uid: entry.uid.clone(), gid: entry.gid.clone() }
+    if current_owner is .Ok(owner) && same_owner(recorded_owner, owner) {
         return
     }
     let chown_result: Option<i32> = try {
@@ -174,9 +175,10 @@ test "entry owner ids" {
     assert !is_owner_id("501 ")
 }
 
-test "chown needed" {
-    assert !chown_needed(501, 20, Owner { uid: "501", gid: "20" })
-    assert chown_needed(501, 20, Owner { uid: "502", gid: "20" })
-    assert chown_needed(501, 20, Owner { uid: "501", gid: "21" })
-    assert chown_needed(501, 20, no_owner())
+test "same owner" {
+    assert same_owner(Owner { uid: "501", gid: "20" }, Owner { uid: "501", gid: "20" })
+    assert !same_owner(Owner { uid: "501", gid: "20" }, Owner { uid: "502", gid: "20" })
+    assert !same_owner(Owner { uid: "501", gid: "20" }, Owner { uid: "501", gid: "21" })
+    assert !same_owner(Owner { uid: "501", gid: "20" }, no_owner())
+    assert same_owner(no_owner(), no_owner())
 }

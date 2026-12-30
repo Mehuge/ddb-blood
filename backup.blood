@@ -206,7 +206,7 @@ pub fn backup_file(file_path: str, relative_path: str, mut run: BackupRun, mut s
     let previous_entry = run.previous_entries.lookup("F:$relative_path")
     let content_hash = ""
     let newly_stored = false
-    if hash_reused_from_previous_backup(previous_entry, file_size, file_ctime, file_mtime, run.previous_backup_time, run.check_hash) is .Some(reused_hash) {
+    if get_reusable_hash(previous_entry, file_size, file_ctime, file_mtime, run.previous_backup_time, run.check_hash) is .Some(reused_hash) {
         // Reuse the previous hash without reading the file, as Node
         // does. One improvement on Node, which trusts the index
         // blindly and so never notices a missing blob: stat that
@@ -367,7 +367,7 @@ pub fn file_unchanged_since_previous_backup(previous_entry: Option<Entry>, curre
 // The hash to reuse for a file, when it is unchanged since the
 // previous backup and --check-hash was not given. .None means the
 // file must be hashed: it is new, changed, or being checked.
-pub fn hash_reused_from_previous_backup(previous_entry: Option<Entry>, current_size: u64, current_ctime: str, current_mtime: str, previous_backup_time: str, check_hash: bool) -> Option<str> {
+pub fn get_reusable_hash(previous_entry: Option<Entry>, current_size: u64, current_ctime: str, current_mtime: str, previous_backup_time: str, check_hash: bool) -> Option<str> {
     if check_hash {
         return .None
     }
@@ -487,9 +487,9 @@ test "incremental reuse matching" {
     assert file_modified_indicator(.Some(previous_file.clone()), 6, "2026-12-27T10:00:00.000Z", "2026-12-27T10:00:00.000Z", backup_time, true) == "u"
     // The reused hash is the previous entry's, and --check-hash or
     // any change means no reuse.
-    let .Some(reused_hash) = hash_reused_from_previous_backup(.Some(previous_file.clone()), 5, "2026-12-27T10:00:00.000Z", "2026-12-27T10:00:00.000Z", backup_time, false) else { assert false }
+    let .Some(reused_hash) = get_reusable_hash(.Some(previous_file.clone()), 5, "2026-12-27T10:00:00.000Z", "2026-12-27T10:00:00.000Z", backup_time, false) else { assert false }
     assert reused_hash == previous_file.hash
-    assert hash_reused_from_previous_backup(.Some(previous_file.clone()), 5, "2026-12-27T10:00:00.000Z", "2026-12-27T10:00:00.000Z", backup_time, true).is_none()
-    assert hash_reused_from_previous_backup(.Some(previous_file.clone()), 6, "2026-12-27T10:00:00.000Z", "2026-12-27T10:00:00.000Z", backup_time, false).is_none()
-    assert hash_reused_from_previous_backup(.None, 5, "2026-12-27T10:00:00.000Z", "2026-12-27T10:00:00.000Z", backup_time, false).is_none()
+    assert get_reusable_hash(.Some(previous_file.clone()), 5, "2026-12-27T10:00:00.000Z", "2026-12-27T10:00:00.000Z", backup_time, true).is_none()
+    assert get_reusable_hash(.Some(previous_file.clone()), 6, "2026-12-27T10:00:00.000Z", "2026-12-27T10:00:00.000Z", backup_time, false).is_none()
+    assert get_reusable_hash(.None, 5, "2026-12-27T10:00:00.000Z", "2026-12-27T10:00:00.000Z", backup_time, false).is_none()
 }
