@@ -42,7 +42,9 @@ directories), restore skip-unchanged/heal-changed, restore
 `--force` over the source (and refusal without it), restore
 filtering, list sets/instances/files, list and verify `--when`
 current across sets, cat (exact, binary, multiple paths, missing
-path), whole-store fsck (orphaned/missing/damaged),
+path, blob with garbage appended after its gzip data), backing up
+a new file identical to a corrupt blob's content heals that blob,
+whole-store fsck (orphaned/missing/damaged),
 modified/added/removed between backups, multiple sets and
 `--when` instances, corrupt blob detection, missing blob detection,
 rerun self-heals missing and truncated blobs, kill-mid-backup then
@@ -88,6 +90,14 @@ match Node and the former XFAIL removed.
   concurrently, so output order is not guaranteed. Blood streams
   in argument order, and errors cleanly on a path not in the
   index where Node crashes.
+- **Node, appended-garbage blob:** cat of a blob with plain text
+  appended after its gzip data crashes Node (ReferenceError in
+  `lib/fs.js`, no output) instead of reporting CORRUPT, and
+  backing up a new file with identical content does not heal it —
+  Node trusts that a blob file exists under a hash and never
+  checks its content when storing. Blood reports CORRUPT with a
+  non-zero exit, and storing identical content rewrites the
+  damaged blob (temp file renamed over the existing blob).
 
 ## First run findings (2026-12-27, Muse's VM)
 

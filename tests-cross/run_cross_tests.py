@@ -1071,6 +1071,81 @@ def case_cat_files(context, impl):
           "cat directory path (%s) exited 0" % impl.name)
 
 
+def append_garbage_to_blob(destination, set_name, path):
+    """Append plain text after a blob's gzip data, as in the manual
+    Windows test of 2026-12-30 (echo HELLO >> blob). The inflated
+    content is unchanged; the trailing bytes are not valid gzip."""
+    entries = read_index_entries(destination, set_name=set_name)
+    entry = [e for e in entries if e["path"] == path][0]
+    blob = blob_path_for(destination, entry)
+    with open(blob, "ab") as blob_file:
+        blob_file.write(b"HELLO\n")
+    return blob
+
+
+def case_cat_blob_with_appended_garbage(context, impl):
+    # Cat of a blob with garbage appended after its gzip data must
+    # report CORRUPT and exit non-zero. The correct content has
+    # already streamed to stdout by then; the exit code and the
+    # CORRUPT report are the signal.
+    case_dir = context.fresh_dir("cat-appended-garbage-" + impl.name)
+    source = case_dir / "source"
+    binary_content = bytes(range(256)) * 40
+    write_file(source / "bin.dat", binary_content)
+    destination = case_dir / "destination"
+    impl.backup(destination, source, set_name="alpha")
+    append_garbage_to_blob(destination, "alpha", "bin.dat")
+
+    catted = impl.run_bytes(
+        ["cat", destination, "--set-name", "alpha", "bin.dat"])
+    check(catted.returncode != 0 and b"CORRUPT" in catted.stderr
+          and catted.stdout == binary_content,
+          "cat appended-garbage blob (%s) exit %d, %d bytes out, "
+          "stderr %r" % (impl.name, catted.returncode,
+                         len(catted.stdout), catted.stderr))
+
+
+def case_identical_file_heals_appended_garbage_blob(context, impl):
+    """A new source file byte-identical to a corrupt blob's content,
+    backed up plainly (no --check-hash), must rewrite that blob:
+    storing content checks the existing blob under its hash and
+    replaces it if damaged (temp file renamed over the existing
+    blob -- the rename-over-existing proof on Windows)."""
+    case_dir = context.fresh_dir("identical-heals-" + impl.name)
+    source = case_dir / "source"
+    binary_content = bytes(range(256)) * 40
+    write_file(source / "bin.dat", binary_content)
+    destination = case_dir / "destination"
+    impl.backup(destination, source, set_name="alpha")
+    append_garbage_to_blob(destination, "alpha", "bin.dat")
+    check(verify_reported_problem(
+        impl.verify(destination, set_name="alpha")),
+        "setup: verify should notice the appended garbage (%s)"
+        % impl.name)
+
+    write_file(source / "copy.dat", binary_content)
+    time.sleep(0.05)
+    impl.backup(destination, source, set_name="alpha")
+
+    for path in ("bin.dat", "copy.dat"):
+        catted = impl.run_bytes(
+            ["cat", destination, "--set-name", "alpha", path])
+        check(catted.returncode == 0 and catted.stdout == binary_content,
+              "cat %s after identical-file heal (%s) exit %d, "
+              "%d bytes out, stderr %r"
+              % (path, impl.name, catted.returncode,
+                 len(catted.stdout), catted.stderr))
+    impl.verify_expect_clean(destination, set_name="alpha")
+    fsck = impl.run(["verify", destination])
+    check(fsck.returncode == 0 and not verify_reported_problem(fsck),
+          "fsck after identical-file heal (%s) exit %d:\\n%s\\n%s"
+          % (impl.name, fsck.returncode, fsck.stdout, fsck.stderr))
+    restored = case_dir / "restored"
+    impl.restore(destination, restored, set_name="alpha")
+    check_trees_match(source, restored,
+                      "identical-file healed restore (%s)" % impl.name)
+
+
 def case_verify_fsck(context, impl):
     case_dir, destination = make_two_set_destination(context, impl, "fsck")
 
@@ -1185,6 +1260,10 @@ CASES = [
     ("list --when current all sets", "single",
      case_list_when_current_all_sets),
     ("cat files", "single", case_cat_files),
+    ("cat blob with appended garbage", "single",
+     case_cat_blob_with_appended_garbage),
+    ("identical file heals appended-garbage blob", "single",
+     case_identical_file_heals_appended_garbage_blob),
     ("verify fsck whole store", "single", case_verify_fsck),
     ("verify --when current all sets", "single",
      case_verify_when_current_all_sets),
@@ -1239,6 +1318,17 @@ KNOWN_DIVERGENCES = {
         "ignores --when without it, fscking the whole store. Blood "
         "verifies every set's instance at that when, and errors "
         "when no set has one",
+    ("cat blob with appended garbage", "node"):
+        "Node's cat crashes on a blob with garbage appended after "
+        "its gzip data (ReferenceError in lib/fs.js, no output), "
+        "instead of reporting CORRUPT. Blood streams the content, "
+        "reports CORRUPT, and exits non-zero",
+    ("identical file heals appended-garbage blob", "node"):
+        "Node trusts that a blob file exists under a hash and never "
+        "checks its content when storing, so backing up a new file "
+        "with identical content does not rewrite a corrupt blob "
+        "(backed up 0 files, blob stays damaged). Blood checks the "
+        "existing blob when storing and rewrites it if damaged",
     ("abort then rerun", "node"):
         "same truncated-blob flaw as above, but timing-dependent: "
         "only when the kill lands mid-blob-write. XPASS means the "
