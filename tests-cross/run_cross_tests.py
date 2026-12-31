@@ -27,8 +27,8 @@ Options:
     --only TEXT   only run cases whose name contains TEXT
     --list        list case names and exit
 
-Exit code is 0 when every case passed (expected failures and skips do
-not count), 1 otherwise. No third-party dependencies; tree comparison
+Exit code is 0 when every case passed (known Node divergences and
+skips do not count), 1 otherwise. No third-party dependencies; tree comparison
 (file lists, sizes, SHA-256 hashes) is done in this script, so it works
 the same on Windows, macOS and Linux.
 """
@@ -2024,7 +2024,7 @@ def main(argv=None):
 
     context = Context(work_root)
     runs = build_runs(implementations, arguments.only)
-    passed = failed = skipped = expected_failures = 0
+    passed = failed = skipped = known_divergences = 0
     failures = []
 
     for label, run_case, divergence in runs:
@@ -2038,7 +2038,7 @@ def main(argv=None):
             if divergence:
                 print("XFAIL %s\n      known divergence: %s\n      %s"
                       % (label, divergence, error))
-                expected_failures += 1
+                known_divergences += 1
                 continue
             print("FAIL  %s\n      %s" % (label, error))
             failures.append(label)
@@ -2054,8 +2054,8 @@ def main(argv=None):
         passed += 1
 
     print()
-    print("Passed %d, failed %d, expected failures %d, skipped %d, total %d"
-          % (passed, failed, expected_failures, skipped, len(runs)))
+    print("Passed %d, failed %d, known Node divergences %d, skipped %d, total %d"
+          % (passed, failed, known_divergences, skipped, len(runs)))
     if failures:
         print("Failing cases:")
         for label in failures:

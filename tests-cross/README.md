@@ -36,7 +36,9 @@ in the ddb checkout) or a built executable. Tree comparison (file
 lists, sizes, SHA-256) is done in the script, so no `diff` needed.
 `--only TEXT` filters cases, `--keep` keeps the temp working
 directory, `--list` lists cases. Exit code 0 means everything passed;
-expected failures (XFAIL) and skips don't count.
+known Node divergences (XFAIL) and skips don't count —
+they are cases asserting the correct behaviour that Node ddb is
+known not to do yet, counted separately from real failures.
 
 ## Cases
 

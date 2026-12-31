@@ -348,7 +348,7 @@ each other on Muse's VM. It immediately found a real bug — Node ddb
 writes the directory's stat size in `D` index lines and Blood's
 parser rejected non-zero directory sizes, so Blood could not read a
 Node ddb store. Fixed, with a unit test. Result after the fix: 32
-passed, 3 expected failures (known Node ddb divergences: no self-heal
+passed, 3 known Node divergences (no self-heal
 of missing/truncated blobs), 0 failed — including Node ddb store →
 Blood verify/restore and Blood store → Node ddb verify/restore,
 basic and large files.
@@ -418,8 +418,7 @@ a missing blob is rewritten — self-healing preserved at near-zero
 cost. A corrupt-but-present blob is still only caught by
 `--check-hash` or `verify`.
 
-Cross-suite after the change: 36 passed, 3 expected failures (known
-Node ddb divergences), 0 failed.
+Cross-suite after the change: 36 passed, 3 known Node divergences, 0 failed.
 
 ### Phase 4 — restore fidelity (done 2026-12-29)
 
@@ -440,8 +439,8 @@ directory mode is skipped there (opening a directory to set it
 fails on Windows; directory times still apply). Ownership was
 left out then and added later; see the extra phase below.
 
-Cross-suite after the change: 45 passed, 4 expected failures (known
-Node ddb divergences, now including directory mtimes), 0 failed.
+Cross-suite after the change: 45 passed, 4 known Node divergences
+(now including directory mtimes), 0 failed.
 
 ### Phase 5 — `list` / `cat` / verify-all, then `clean` / `rm` (done 2026-12-29/30)
 
@@ -451,8 +450,7 @@ sets/instances/files, `cat` exact paths out of a backup, and
 with `--set-name`, and every set's matching instance with
 `--when` alone — that last row ruled on 2026-12-29, superseding
 Node ddb's silently ignoring `--when` without a set name.
-Cross-suite after that change: 52 passed, 7 expected failures
-(known Node ddb divergences), 0 failed.
+Cross-suite after that change: 52 passed, 7 known Node divergences, 0 failed.
 
 The destructive half landed 2026-12-30, on the approved scope:
 `clean` and `rm` both preview by default and delete only under
@@ -584,8 +582,7 @@ the HTTP layer is hand-rolled over raw sockets (`http.blood`)
 because Blood's http package cannot stream an upload, and no
 blob is ever held whole in RAM.
 
-Cross-suite after the change: 65 passed, 12 expected failures
-(known Node ddb divergences), 0 failed, including Blood client
+Cross-suite after the change: 65 passed, 12 known Node divergences, 0 failed, including Blood client
 against a real Node server (v1) and against a Blood server
 (v2, every command, auth refusal, aborted upload, Node client
 failing cleanly). Unit tests 48/48.
