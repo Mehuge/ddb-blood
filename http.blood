@@ -4,10 +4,12 @@ namespace ddb_blood
 //
 // Why hand-rolled: Blood's http package cannot stream an upload
 // (the whole blob would sit in RAM), and blobs are the one thing
-// here that can be arbitrarily large. std.sys.Net gives blocking
-// TCP with send/recv, which is all this needs. Bodies stream in
-// chunks both ways; only headers and small control messages are
-// ever held whole, and those are size-capped.
+// here that can be arbitrarily large. std.sys.Net gives TCP with
+// send/recv, and Blood's tls.io package wraps a socket in TLS 1.3
+// when the destination is https (or the server was given a
+// certificate); either way bodies stream in chunks both ways and
+// only headers and small control messages are ever held whole,
+// size-capped.
 //
 // One request per connection, Connection: close. That costs a TCP
 // handshake per request, which v2's batch endpoints exist to
@@ -23,13 +25,115 @@ namespace ddb_blood
 pub const largest_http_headers: u64 = 65536
 pub const http_chunk_size: u64 = 65536
 
+// The wire under HTTP: a plain socket, or a TLS 1.3 stream over
+// one (Blood's tls.io package). Closed is the placeholder left
+// behind while a stream is swapped out to read or write, since
+// tls.io.Stream operations consume and return the stream.
+pub enum HttpTransport {
+    Plain(std.os.Fd),
+    Tls(tls.io.Stream),
+    Closed,
+}
+
 pub struct HttpConnection {
-    pub socket: std.os.Fd
+    pub transport: HttpTransport
     // Bytes received but not yet consumed: recv() returns whatever
     // the kernel had, which is rarely exactly one header block or
     // one body chunk.
     pub buffered: Vec<u8>
     pub peer_closed: bool
+}
+
+pub fn http_connection_plain(move socket: std.os.Fd) -> HttpConnection {
+    HttpConnection { transport: .Plain(move socket), buffered: [], peer_closed: false }
+}
+
+pub fn http_connection_tls(move stream: tls.io.Stream) -> HttpConnection {
+    HttpConnection { transport: .Tls(move stream), buffered: [], peer_closed: false }
+}
+
+// Put a transport back into a connection after a read/write
+// swap. The placeholder it replaces is consumed, not dropped:
+// the enum is linear because a TLS stream is.
+priv fn set_transport(mut connection: HttpConnection, move transport: HttpTransport) needs { std.sys.Net } {
+    let replaced = std.mem.replace(mut connection.transport, move transport)
+    match move replaced {
+        .Plain(socket) => std.sys.Net.close_quiet(move socket),
+        .Tls(stream) => stream.close(),
+        .Closed => {},
+    }
+}
+
+priv fn monotonic_milliseconds() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000
+}
+
+priv fn random_seed() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(32)?
+    [raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+     raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+     raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
+     raw[24], raw[25], raw[26], raw[27], raw[28], raw[29], raw[30], raw[31]]
+}
+
+// A TLS handshake that has not finished within this long is
+// abandoned: the peer is stuck, hostile, or not speaking TLS.
+pub const tls_handshake_limit_ms: u64 = 10000
+
+// Drive a handshake on a non-blocking socket to completion.
+// Manual advance, not drive(), so a certificate refusal reports
+// its actual reason (unknown issuer, name mismatch) instead of a
+// coarse protocol error. .None after printing why; the socket is
+// closed either way it fails.
+priv fn finish_tls_handshake(move handshake: tls.io.Handshake, what: str) -> Option<tls.io.Stream> needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let deadline_ms = monotonic_milliseconds() + tls_handshake_limit_ms
+    loop (state: tls.io.Handshake = move handshake) {
+        if monotonic_milliseconds() > deadline_ms {
+            state.close()
+            std.sys.Stdio.eprintln("error: $what TLS handshake timed out")
+            return .None
+        }
+        let advanced = try state.advance()
+        let drive = match advanced {
+            .Ok(drive) => drive,
+            .Err(error) => {
+                std.sys.Stdio.eprintln("error: $what TLS handshake failed: ${std.text.show(error)}")
+                return .None
+            },
+        }
+        match drive {
+            .Waiting { hs: next } => {
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(move next)
+            },
+            .Open { stream } => return .Some(move stream),
+        }
+    }
+    .None
+}
+
+// Non-blocking is required for the handshake deadline to bite:
+// on a blocking socket a silent peer parks the handshake inside
+// recv past any timeout. .None (socket closed) on failure.
+priv fn make_nonblocking(move socket: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let set = try { std.sys.Net.set_nonblocking(socket, true)?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !set {
+        std.sys.Net.close_quiet(move socket)
+        return .None
+    }
+    .Some(move socket)
+}
+
+// Wrap an accepted socket in TLS as the server. .None after
+// printing why (a plain-HTTP client, a port scan, a bad cert on
+// our side all land here); the server carries on accepting.
+pub fn accept_tls_connection(server: tls.TlsServer, move socket: std.os.Fd) -> Option<HttpConnection> needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.os.Errno } {
+    let .Some(nonblocking_socket) = make_nonblocking(move socket) else { return .None }
+    let handshake = tls.io.Handshake.server_manual(server, move nonblocking_socket, random_seed()?)
+    let .Some(stream) = finish_tls_handshake(move handshake, "server") else { return .None }
+    .Some(http_connection_tls(move stream))
 }
 
 pub struct HttpMessage {
@@ -52,7 +156,7 @@ pub fn http_header(message: HttpMessage, name: str) -> str {
 // Connect to host:port, resolving the name and trying each
 // address in resolver order. .None when nothing connects; the
 // caller reports it with the destination the user typed.
-pub fn http_connect(host: str, port: u16) -> Option<HttpConnection> needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+priv fn connect_socket(host: str, port: u16) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } {
     let resolved = try std.sys.Dns.resolve(host)
     let .Ok(addresses) = resolved else {
         std.sys.Stdio.eprintln("error: cannot resolve $host")
@@ -64,28 +168,94 @@ pub fn http_connect(host: str, port: u16) -> Option<HttpConnection> needs { std.
         let socket_address = std.sys.SocketAddr.from_ip(ip, port)
         let connected = try std.sys.Net.connect(socket_address, .None)
         let .Ok(socket) = connected else { continue }
-        return .Some(HttpConnection { socket: socket, buffered: [], peer_closed: false })
+        return .Some(move socket)
     }
     .None
 }
 
+pub fn http_connect(host: str, port: u16) -> Option<HttpConnection> needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+    let .Some(socket) = connect_socket(host, port) else { return .None }
+    .Some(http_connection_plain(move socket))
+}
+
+// Connect and wrap in TLS. The client value carries the name
+// to verify and the trust roots (system store, or a --tls-ca
+// bundle); the caller builds it once per command and reuses it
+// per connection. Verification failure is final: no retry over
+// plain HTTP, no accept-anyway path.
+pub fn https_connect(host: str, port: u16, client: tls.Client) -> Option<HttpConnection> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.os.Errno } {
+    let .Some(socket) = connect_socket(host, port) else { return .None }
+    let .Some(nonblocking_socket) = make_nonblocking(move socket) else { return .None }
+    let handshake = tls.io.Handshake.from_client_manual(client, move nonblocking_socket, random_seed()?, std.sys.Clock.wall())
+    let .Some(stream) = finish_tls_handshake(move handshake, "client") else { return .None }
+    .Some(http_connection_tls(move stream))
+}
+
 pub fn http_close(move connection: HttpConnection) needs { std.sys.Net } {
-    std.sys.Net.close_quiet(move connection.socket)
+    match move connection.transport {
+        .Plain(socket) => std.sys.Net.close_quiet(move socket),
+        // Clean close_notify so the peer can tell a finished
+        // response from a truncated one.
+        .Tls(stream) => { let _ = stream.shutdown_write().close() },
+        .Closed => {},
+    }
 }
 
 // Receive more bytes into the buffer. False at end of stream.
-priv fn http_fill(mut connection: HttpConnection) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+// A TLS stream is non-blocking: Blocked means wait for the peer,
+// exactly as a blocking recv would, with no timeout -- the same
+// contract plain connections have always had here.
+priv fn http_fill(mut connection: HttpConnection) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     if connection.peer_closed {
         return false
     }
-    let received = std.bytes.Bytes.new()
-    let count = std.sys.Net.recv(connection.socket, mut received)?
-    if count == 0 {
-        connection.peer_closed = true
-        return false
+    let transport = std.mem.replace(mut connection.transport, .Closed)
+    match move transport {
+        .Plain(socket) => {
+            let received = std.bytes.Bytes.new()
+            let received_count = try std.sys.Net.recv(socket, mut received)
+            set_transport(mut connection, .Plain(move socket))
+            let count = received_count?
+            if count == 0 {
+                connection.peer_closed = true
+                return false
+            }
+            connection.buffered.push_bytes(received.view_of())
+            true
+        },
+        .Tls(stream) => {
+            let received = std.bytes.Bytes.new()
+            loop (current: tls.io.Stream = move stream) {
+                let (next, flow) = current.read(mut received)
+                match flow {
+                    .Moved { n: _ } => {
+                        set_transport(mut connection, .Tls(move next))
+                        connection.buffered.push_bytes(received.view_of())
+                        return true
+                    },
+                    .Blocked => {
+                        std.sys.Clock.sleep(std.time.millis(1))
+                        continue(move next)
+                    },
+                    .Ended => {
+                        set_transport(mut connection, .Tls(move next))
+                        connection.peer_closed = true
+                        return false
+                    },
+                    .Failed { error: _ } => {
+                        set_transport(mut connection, .Tls(move next))
+                        connection.peer_closed = true
+                        return false
+                    },
+                }
+            }
+            false
+        },
+        .Closed => {
+            connection.peer_closed = true
+            false
+        },
     }
-    connection.buffered.push_bytes(received.view_of())
-    true
 }
 
 // Drop the first count buffered bytes.
@@ -98,7 +268,7 @@ priv fn http_consume(mut connection: HttpConnection, count: u64) {
 // One CRLF- or LF-terminated line, without the terminator. .None
 // at end of stream with nothing buffered, or when the line grows
 // past the header cap (a peer that never sends a newline).
-pub fn http_read_line(mut connection: HttpConnection) -> Option<str> needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+pub fn http_read_line(mut connection: HttpConnection) -> Option<str> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     while true {
         let newline_at = std.bytes.find_byte(connection.buffered, 0, connection.buffered.len(), 10)
         if newline_at < connection.buffered.len() {
@@ -128,7 +298,7 @@ pub fn http_read_line(mut connection: HttpConnection) -> Option<str> needs { std
 // Exactly count bytes, or fewer only at end of stream. Callers
 // that need exactness compare the length themselves: a short body
 // is a truncated upload/download and must not pass as complete.
-pub fn http_read_exact(mut connection: HttpConnection, count: u64) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+pub fn http_read_exact(mut connection: HttpConnection, count: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     while connection.buffered.len() < count {
         if !http_fill(mut connection)? {
             break
@@ -147,7 +317,7 @@ pub fn http_read_exact(mut connection: HttpConnection, count: u64) -> Vec<u8> ne
 // Read a request or response head: start line plus headers, names
 // lowercased. .None when the peer sent nothing, sent garbage, or
 // exceeded the header cap. is_response selects status-line parsing.
-pub fn http_read_message(mut connection: HttpConnection, is_response: bool) -> Option<HttpMessage> needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+pub fn http_read_message(mut connection: HttpConnection, is_response: bool) -> Option<HttpMessage> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let .Some(start_line) = http_read_line(mut connection)? else { return .None }
     let message = HttpMessage { method: "", path: "", status: 0, reason: "", headers: Map.new() }
     if is_response {
@@ -268,7 +438,7 @@ pub fn http_body_reader(message: HttpMessage, is_response: bool) -> HttpBodyRead
 // body (peer closed early) also ends here; callers that care
 // compare the total against what they expected, which every
 // blob transfer does via its hash and size.
-pub fn http_read_body_chunk(mut connection: HttpConnection, mut reader: HttpBodyReader) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+pub fn http_read_body_chunk(mut connection: HttpConnection, mut reader: HttpBodyReader) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     if reader.finished {
         return []
     }
@@ -403,34 +573,70 @@ pub fn hex_count(value: u64) -> str {
     text
 }
 
-pub fn http_send(connection: HttpConnection, bytes: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
-    std.sys.Net.send(connection.socket, bytes)?
+// Send every byte. A TLS stream accepts plaintext only once
+// earlier ciphertext has drained, so Blocked waits and retries,
+// as a blocking send would; Ended/Failed surface as tls.Error
+// for the caller to report, never a silent short write.
+pub fn http_send(mut connection: HttpConnection, bytes: [u8]) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, tls.Error } {
+    let transport = std.mem.replace(mut connection.transport, .Closed)
+    match move transport {
+        .Plain(socket) => {
+            let sent = try std.sys.Net.send(socket, bytes)
+            set_transport(mut connection, .Plain(move socket))
+            sent?
+        },
+        .Tls(stream) => {
+            loop (current: tls.io.Stream = move stream, at: u64 = 0) {
+                if at >= bytes.len() {
+                    set_transport(mut connection, .Tls(move current))
+                    return
+                }
+                let (next, flow) = current.write(bytes[at..bytes.len()])
+                match flow {
+                    .Moved { n } => continue(move next, at + n),
+                    .Blocked => {
+                        std.sys.Clock.sleep(std.time.millis(1))
+                        continue(move next, at)
+                    },
+                    .Ended => {
+                        set_transport(mut connection, .Tls(move next))
+                        fail tls.Error.Truncated { at: tls.Phase.Connected }
+                    },
+                    .Failed { error } => {
+                        set_transport(mut connection, .Tls(move next))
+                        fail error
+                    },
+                }
+            }
+        },
+        .Closed => fail tls.Error.Truncated { at: tls.Phase.Connected },
+    }
 }
 
-pub fn http_send_text(connection: HttpConnection, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
-    std.sys.Net.send(connection.socket, std.bytes.of_str(text))?
+pub fn http_send_text(mut connection: HttpConnection, text: str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, tls.Error } {
+    http_send(mut connection, std.bytes.of_str(text))?
 }
 
 // One chunk of a chunked body. Empty bytes are the terminator and
 // go through http_finish_chunked_body instead, so an accidental
 // empty chunk cannot end a body early.
-pub fn http_send_chunk(connection: HttpConnection, bytes: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+pub fn http_send_chunk(mut connection: HttpConnection, bytes: [u8]) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, tls.Error } {
     if bytes.is_empty() {
         return
     }
-    http_send_text(connection, "${hex_count(bytes.len())}\r\n")?
-    http_send(connection, bytes)?
-    http_send_text(connection, "\r\n")?
+    http_send_text(mut connection, "${hex_count(bytes.len())}\r\n")?
+    http_send(mut connection, bytes)?
+    http_send_text(mut connection, "\r\n")?
 }
 
-pub fn http_finish_chunked_body(connection: HttpConnection) needs { std.sys.Net } fails { std.sys.IoError } {
-    http_send_text(connection, "0\r\n\r\n")?
+pub fn http_finish_chunked_body(mut connection: HttpConnection) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, tls.Error } {
+    http_send_text(mut connection, "0\r\n\r\n")?
 }
 
 // Read a whole small body as text, capped. For control messages
 // (index text, lists, batch replies); blobs never come through
 // here. .None when the body exceeds the cap or is not UTF-8.
-pub fn http_read_body_text(mut connection: HttpConnection, message: HttpMessage, is_response: bool, largest_bytes: u64) -> Option<str> needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+pub fn http_read_body_text(mut connection: HttpConnection, message: HttpMessage, is_response: bool, largest_bytes: u64) -> Option<str> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let reader = http_body_reader(message, is_response)
     let body: Vec<u8> = []
     while true {
@@ -484,7 +690,7 @@ pub fn http_body_stream(message: HttpMessage) -> HttpBodyStream {
     HttpBodyStream { reader: http_body_reader(message, false), buffered: [] }
 }
 
-priv fn http_body_fill(mut connection: HttpConnection, mut stream: HttpBodyStream) -> bool needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+priv fn http_body_fill(mut connection: HttpConnection, mut stream: HttpBodyStream) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let chunk = http_read_body_chunk(mut connection, mut stream.reader)?
     if chunk.is_empty() {
         return false
@@ -494,7 +700,7 @@ priv fn http_body_fill(mut connection: HttpConnection, mut stream: HttpBodyStrea
 }
 
 // One LF-terminated frame header line, .None at end of body.
-pub fn http_body_read_line(mut connection: HttpConnection, mut stream: HttpBodyStream) -> Option<str> needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+pub fn http_body_read_line(mut connection: HttpConnection, mut stream: HttpBodyStream) -> Option<str> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     while true {
         let newline_at = std.bytes.find_byte(stream.buffered, 0, stream.buffered.len(), 10)
         if newline_at < stream.buffered.len() {
@@ -520,7 +726,7 @@ pub fn http_body_read_line(mut connection: HttpConnection, mut stream: HttpBodyS
 
 // Exactly count body bytes into a file, streaming. False when the
 // body ends early (aborted upload): the caller discards the file.
-pub fn http_body_read_exact_to_file(mut connection: HttpConnection, mut stream: HttpBodyStream, count: u64, move file: std.os.Fd) -> bool needs { std.sys.Fs, std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+pub fn http_body_read_exact_to_file(mut connection: HttpConnection, mut stream: HttpBodyStream, count: u64, move file: std.os.Fd) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     defer std.sys.Fs.close_quiet(move file)
     let remaining = count
     while remaining > 0 {

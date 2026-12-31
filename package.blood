@@ -5,6 +5,17 @@ Package {
     // The only C symbols reached directly: lstat through std's
     // FsSys binding (to record uid/gid, which std.sys.Stat omits)
     // and chown through OwnershipSys in ownership.blood (to
-    // restore them). Both libc, already linked; no new dependency.
+    // restore them). Both libc, already linked.
     ffi: Ffi { symbols: ["lstat", "chown"] }
+    // TLS 1.3 for https remote destinations and the v2 server.
+    // Blood's own tls packages: early pre-alpha and unaudited, as
+    // is Blood itself; see README. tls.io is the socket layer,
+    // tls the handshake/certificate checks under it. Caps are the
+    // minimum each declares: reading PEM files and sockets.
+    deps: [
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+    grants: [
+        Grant { via: ["tls.io", "tls"], caps: [.Fs] }
+    ]
 }

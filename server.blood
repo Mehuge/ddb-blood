@@ -24,8 +24,10 @@ namespace ddb_blood
 // "*" for any). Every endpoint except the version probe
 // requires a login token. There is no /dump.
 //
-// HTTP only, no TLS yet: trusted networks only. Access keys and
-// tokens cross the wire in clear.
+// Plain HTTP by default (trusted networks; access keys and
+// tokens in clear). With --tls-cert FILE --tls-key FILE the
+// server speaks https (TLS 1.3) instead, and only https: a
+// plain-HTTP client fails the handshake and is dropped.
 //
 // One connection at a time, one request per connection. Backups
 // are batch-shaped (has/put/index in three requests), so a
@@ -64,29 +66,117 @@ pub const session_idle_limit_ms: u64 = 900000
 pub const largest_control_body: u64 = 16777216
 pub const largest_index_body: u64 = 268435456
 
+// The TLS server identity from --tls-cert/--tls-key, both or
+// neither. .None (after printing why) when exactly one is given
+// or the PEM files do not load: serving plain HTTP when the
+// operator asked for TLS would be the worst failure mode here.
+// The outer Option is "refuse to start"; the inner is the
+// identity, absent for a plain server.
+priv fn load_tls_server(options: Options) -> Option<Option<tls.TlsServer>> needs { std.sys.Fs, std.sys.Stdio } {
+    if options.tls_cert_path.is_empty() && options.tls_key_path.is_empty() {
+        return .Some(.None)
+    }
+    if options.tls_cert_path.is_empty() || options.tls_key_path.is_empty() {
+        std.sys.Stdio.eprintln("error: --tls-cert and --tls-key must be given together")
+        return .None
+    }
+    let cert_read = try std.sys.Fs.read(options.tls_cert_path)
+    let .Ok(cert_pem) = cert_read else {
+        std.sys.Stdio.eprintln("error: cannot read --tls-cert file ${options.tls_cert_path}")
+        return .None
+    }
+    let key_read = try std.sys.Fs.read(options.tls_key_path)
+    let .Ok(key_pem) = key_read else {
+        std.sys.Stdio.eprintln("error: cannot read --tls-key file ${options.tls_key_path}")
+        return .None
+    }
+    // No SNI names: one identity, served as the fallback whatever
+    // name the client asks for; the client verifies the name
+    // against the certificate itself.
+    let identity_result = try tls.ServerIdentity.from_pem(cert_pem, key_pem, [])
+    let identity = match identity_result {
+        .Ok(identity) => identity,
+        .Err(error) => {
+            std.sys.Stdio.eprintln("error: --tls-cert/--tls-key do not load as a certificate chain and key: ${std.text.show(error)}")
+            return .None
+        },
+    }
+    let server_result = try tls.TlsServer.from_config(tls.ServerConfig { identities: [move identity], fallback: .Some(0) })
+    let server = match server_result {
+        .Ok(server) => server,
+        .Err(error) => {
+            std.sys.Stdio.eprintln("error: TLS server configuration refused: ${std.text.show(error)}")
+            return .None
+        },
+    }
+    .Some(.Some(server))
+}
+
 pub fn serve(options: Options) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let .Some(store) = require_store(options.destination, true)? else { return 1 }
     let .Some(auth) = load_auth_file(store.destination)? else { return 1 }
+    let .Some(tls_server) = load_tls_server(options) else { return 2 }
     let bind_ip = try std.sys.IpAddr.parse(options.bind_address)
     let .Ok(ip) = bind_ip else {
         std.sys.Stdio.eprintln("error: --bind ${options.bind_address} is not an IP address")
+        match move tls_server {
+            .Some(server) => server.close(),
+            .None => {},
+        }
         return 2
     }
-    let listener = std.sys.Net.listen(std.sys.SocketAddr.from_ip(ip, options.port.to_u16()), std.sys.ListenOptions {})?
+    let listener = try { std.sys.Net.listen(std.sys.SocketAddr.from_ip(ip, options.port.to_u16()), std.sys.ListenOptions {})? } catch {
+        err => {
+            match move tls_server {
+                .Some(server) => server.close(),
+                .None => {},
+            }
+            fail err
+        },
+    }
     defer std.sys.Net.close_quiet(move listener)
-    std.sys.Stdio.eprintln("ddb v2 server serving ${store.destination} on ${options.bind_address}:${options.port} (HTTP only, trusted networks)")
+    if tls_server.is_some() {
+        std.sys.Stdio.eprintln("ddb v2 server serving ${store.destination} on https://${options.bind_address}:${options.port}/")
+    }
+    if tls_server.is_none() {
+        std.sys.Stdio.eprintln("ddb v2 server serving ${store.destination} on ${options.bind_address}:${options.port} (plain HTTP, trusted networks)")
+    }
     let state = ServerState { store: store, auth: auth, sessions: Map.new(), verbose: options.verbose }
     while true {
         let accepted = try std.sys.Net.accept(listener)
         let .Ok(socket) = accepted else { continue }
-        let connection = HttpConnection { socket: socket, buffered: [], peer_closed: false }
+        // Peer address for allow lists, read before any TLS
+        // wrapping: a wrapped stream only lends a BorrowedFd,
+        // which peer_addr cannot take.
+        let peer = peer_address(socket)
+        let connection = http_connection_plain(move socket)
+        if tls_server is .Some(server) {
+            // Unwrap the plain placeholder to hand the socket to
+            // the TLS handshake.
+            let plain_socket = match move connection.transport {
+                .Plain(socket) => socket,
+                .Tls(stream) => { stream.close(); continue },
+                .Closed => continue,
+            }
+            let accepted_tls = try accept_tls_connection(server, move plain_socket)
+            let .Ok(tls_connection) = accepted_tls else {
+                std.sys.Stdio.eprintln("error: TLS accept failed")
+                continue
+            }
+            let .Some(wrapped) = tls_connection else { continue }
+            connection = wrapped
+        }
         // One bad request must not kill the server: handle, report,
         // close, accept the next.
-        let handled: Option<()> = try handle_server_request(mut state, mut connection)
+        let handled: Option<()> = try handle_server_request(mut state, mut connection, peer)
         if handled.is_none() {
             std.sys.Stdio.eprintln("error: request failed")
         }
         http_close(move connection)
+    }
+    match move tls_server {
+        .Some(server) => server.close(),
+        .None => {},
     }
     0
 }
@@ -189,7 +279,7 @@ pub fn account_allows_peer(account: AuthAccount, peer: str) -> bool {
     false
 }
 
-priv fn server_reply(connection: HttpConnection, status: u64, body: str) needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn server_reply(mut connection: HttpConnection, status: u64, body: str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, tls.Error } {
     let reason = "OK"
     if status == 400 {
         reason = "Bad Request"
@@ -209,44 +299,44 @@ priv fn server_reply(connection: HttpConnection, status: u64, body: str) needs {
     if status == 500 {
         reason = "Internal Server Error"
     }
-    http_send_text(connection, "HTTP/1.1 $status $reason\r\nContent-Type: text/plain\r\nContent-Length: ${body.len()}\r\nConnection: close\r\nX-Ddb-Protocol: 2\r\n\r\n")?
-    http_send_text(connection, body)?
+    http_send_text(mut connection, "HTTP/1.1 $status $reason\r\nContent-Type: text/plain\r\nContent-Length: ${body.len()}\r\nConnection: close\r\nX-Ddb-Protocol: 2\r\n\r\n")?
+    http_send_text(mut connection, body)?
 }
 
-priv fn handle_server_request(mut state: ServerState, mut connection: HttpConnection) needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+priv fn handle_server_request(mut state: ServerState, mut connection: HttpConnection, peer: str) needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.os.Errno, tls.Error } {
     let .Some(request) = http_read_message(mut connection, false)? else {
         return
     }
     if state.verbose {
         std.sys.Stdio.eprintln("${request.method} ${request.path}")
     }
-    let peer = peer_address(connection.socket)
+
     if request.path == "/v2/probe" {
         // The one unauthenticated answer: protocol version only.
-        server_reply(connection, 401, "ddb protocol 2; authentication required\n")?
+        server_reply(mut connection, 401, "ddb protocol 2; authentication required\n")?
         return
     }
     if request.path == "/v2/login" && request.method == "POST" {
         let .Some(access_key) = http_read_body_text(mut connection, request, false, largest_control_body)? else {
-            server_reply(connection, 400, "bad login body\n")?
+            server_reply(mut connection, 400, "bad login body\n")?
             return
         }
         let .Some(account) = state.auth.keys.lookup(trimmed(access_key)) else {
-            server_reply(connection, 403, "access denied\n")?
+            server_reply(mut connection, 403, "access denied\n")?
             return
         }
         if !account_allows_peer(account, peer) {
-            server_reply(connection, 403, "access denied\n")?
+            server_reply(mut connection, 403, "access denied\n")?
             return
         }
         let token_bytes = std.sys.Random.bytes(32)?
         let token = digest_hex(token_bytes)
         state.sessions.insert(token.clone(), LoginSession { userid: account.userid.clone(), last_used_ms: monotonic_ms() })
-        server_reply(connection, 200, "$token\n")?
+        server_reply(mut connection, 200, "$token\n")?
         return
     }
     let .Some(userid) = authenticated_userid(mut state, request) else {
-        server_reply(connection, 403, "access denied\n")?
+        server_reply(mut connection, 403, "access denied\n")?
         return
     }
     route_v2_request(mut state, mut connection, request, userid)?
@@ -311,10 +401,10 @@ pub fn percent_decoded(text: str) -> str {
     decoded
 }
 
-priv fn route_v2_request(mut state: ServerState, mut connection: HttpConnection, request: HttpMessage, userid: str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+priv fn route_v2_request(mut state: ServerState, mut connection: HttpConnection, request: HttpMessage, userid: str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, tls.Error } {
     let segments = path_segments(request.path)
     if segments.len() < 2 || segments[0] != "v2" {
-        server_reply(connection, 404, "not a v2 endpoint\n")?
+        server_reply(mut connection, 404, "not a v2 endpoint\n")?
         return
     }
     let verb = segments[1].clone()
@@ -323,7 +413,7 @@ priv fn route_v2_request(mut state: ServerState, mut connection: HttpConnection,
         if authorization.starts_with("token ") {
             state.sessions.remove(authorization[6..authorization.len()].clone())
         }
-        server_reply(connection, 200, "logged out\n")?
+        server_reply(mut connection, 200, "logged out\n")?
         return
     }
     if verb == "instances" && request.method == "GET" {
@@ -334,46 +424,46 @@ priv fn route_v2_request(mut state: ServerState, mut connection: HttpConnection,
             }
             listing.push("${instance.set_name}\t${instance.when}\n")
         }
-        server_reply(connection, 200, listing)?
+        server_reply(mut connection, 200, listing)?
         return
     }
     if verb == "index" && segments.len() == 4 && request.method == "GET" {
         let instance = InstanceRef { userid: userid.clone(), set_name: segments[2].clone(), when: segments[3].clone() }
         if !is_safe_instance_name(instance.set_name) || !is_safe_instance_name(instance.when) {
-            server_reply(connection, 400, "unsafe set name or instance\n")?
+            server_reply(mut connection, 400, "unsafe set name or instance\n")?
             return
         }
         let path = index_path_for(state.store.destination, instance)
         if !std.sys.Fs.exists(path)? {
-            server_reply(connection, 404, "no such instance\n")?
+            server_reply(mut connection, 404, "no such instance\n")?
             return
         }
-        server_reply(connection, 200, std.sys.Fs.read_text(path)?)?
+        server_reply(mut connection, 200, std.sys.Fs.read_text(path)?)?
         return
     }
     if verb == "blob" && segments.len() == 4 && request.method == "GET" {
         let hash = segments[2].clone()
         let .Some(size) = parse_count(segments[3]) else {
-            server_reply(connection, 400, "bad blob size\n")?
+            server_reply(mut connection, 400, "bad blob size\n")?
             return
         }
         if !is_sha256_hex(hash) {
-            server_reply(connection, 400, "bad blob hash\n")?
+            server_reply(mut connection, 400, "bad blob hash\n")?
             return
         }
         let path = blob_path(state.store.destination, hash, size)
         if !std.sys.Fs.exists(path)? {
-            server_reply(connection, 404, "no such blob\n")?
+            server_reply(mut connection, 404, "no such blob\n")?
             return
         }
         let blob_size = std.sys.Fs.stat(path)?.len
-        http_send_text(connection, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: $blob_size\r\nConnection: close\r\nX-Ddb-Protocol: 2\r\n\r\n")?
-        stream_file_to_connection(path, blob_size, connection)?
+        http_send_text(mut connection, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: $blob_size\r\nConnection: close\r\nX-Ddb-Protocol: 2\r\n\r\n")?
+        stream_file_to_connection(path, blob_size, mut connection)?
         return
     }
     if verb == "has" && request.method == "POST" {
         let .Some(body) = http_read_body_text(mut connection, request, false, largest_control_body)? else {
-            server_reply(connection, 400, "bad has body\n")?
+            server_reply(mut connection, 400, "bad has body\n")?
             return
         }
         let missing = ""
@@ -383,11 +473,11 @@ priv fn route_v2_request(mut state: ServerState, mut connection: HttpConnection,
             }
             let (hash, size_text) = split_first(line)
             let .Some(size) = parse_count(size_text) else {
-                server_reply(connection, 400, "bad has line\n")?
+                server_reply(mut connection, 400, "bad has line\n")?
                 return
             }
             if !is_sha256_hex(hash) {
-                server_reply(connection, 400, "bad hash in has list\n")?
+                server_reply(mut connection, 400, "bad hash in has list\n")?
                 return
             }
             // Present means present and good: a corrupt blob is
@@ -399,7 +489,7 @@ priv fn route_v2_request(mut state: ServerState, mut connection: HttpConnection,
             }
             missing.push("$hash $size\n")
         }
-        server_reply(connection, 200, missing)?
+        server_reply(mut connection, 200, missing)?
         return
     }
     if verb == "put-batch" && request.method == "POST" {
@@ -412,13 +502,13 @@ priv fn route_v2_request(mut state: ServerState, mut connection: HttpConnection,
     }
     if verb == "clean" && request.method == "POST" {
         let .Some(body) = http_read_body_text(mut connection, request, false, largest_control_body)? else {
-            server_reply(connection, 400, "bad clean body\n")?
+            server_reply(mut connection, 400, "bad clean body\n")?
             return
         }
         let options = server_command_options(state.store.destination, trimmed(body) == "yes")
         let report = ""
         let exit_code = clean_store_report(options, mut report)?
-        server_reply(connection, if exit_code == 0 { 200 } else { 409 }, report)?
+        server_reply(mut connection, if exit_code == 0 { 200 } else { 409 }, report)?
         return
     }
     if verb == "rm" && request.method == "POST" {
@@ -429,7 +519,7 @@ priv fn route_v2_request(mut state: ServerState, mut connection: HttpConnection,
         server_verify(mut state, mut connection, request, userid)?
         return
     }
-    server_reply(connection, 404, "not a v2 endpoint\n")?
+    server_reply(mut connection, 404, "not a v2 endpoint\n")?
 }
 
 priv fn server_command_options(destination: str, yes: bool) -> Options {
@@ -453,17 +543,20 @@ priv fn server_command_options(destination: str, yes: bool) -> Options {
         require_v2: false,
         port: 4444,
         bind_address: "0.0.0.0",
+        tls_cert_path: "",
+        tls_key_path: "",
+        tls_ca_path: "",
     }
 }
 
-priv fn stream_file_to_connection(path: str, size: u64, connection: HttpConnection) needs { std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
+priv fn stream_file_to_connection(path: str, size: u64, mut connection: HttpConnection) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, tls.Error } {
     let file = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move file)
     let offset: u64 = 0
     while offset < size {
         let length = chunk_length(size, offset, http_chunk_size)
         let chunk = std.sys.Fs.read_exact_at(file, offset, length)?
-        http_send(connection, chunk)?
+        http_send(mut connection, chunk)?
         offset += length
     }
 }
@@ -476,7 +569,7 @@ priv fn stream_file_to_connection(path: str, size: u64, connection: HttpConnecti
 // server flaw this protocol exists to fix. Blobs stored before a
 // later frame fails stay as orphans for clean; no index refers
 // to them yet, because the index uploads after the batch.
-priv fn server_put_batch(mut state: ServerState, mut connection: HttpConnection, request: HttpMessage) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+priv fn server_put_batch(mut state: ServerState, mut connection: HttpConnection, request: HttpMessage) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, tls.Error } {
     let stream = http_body_stream(request)
     let stored_count: u64 = 0
     let unique_suffix = "${instance_stamp(std.sys.Clock.wall())}-${std.sys.Clock.now()}"
@@ -488,15 +581,15 @@ priv fn server_put_batch(mut state: ServerState, mut connection: HttpConnection,
         let (hash, rest) = split_first(header_line)
         let (size_text, compressed_text) = split_first(rest)
         let .Some(size) = parse_count(size_text) else {
-            server_reply(connection, 400, "bad put-batch frame\n")?
+            server_reply(mut connection, 400, "bad put-batch frame\n")?
             return
         }
         let .Some(compressed_size) = parse_count(compressed_text) else {
-            server_reply(connection, 400, "bad put-batch frame\n")?
+            server_reply(mut connection, 400, "bad put-batch frame\n")?
             return
         }
         if !is_sha256_hex(hash) {
-            server_reply(connection, 400, "bad hash in put-batch\n")?
+            server_reply(mut connection, 400, "bad hash in put-batch\n")?
             return
         }
         std.sys.Fs.make_dir_all(blob_dir(state.store.destination, hash))?
@@ -518,10 +611,10 @@ priv fn server_put_batch(mut state: ServerState, mut connection: HttpConnection,
             continue
         }
         std.sys.Fs.remove(partial_path)?
-        server_reply(connection, 400, "blob $hash failed its hash check; not stored\n")?
+        server_reply(mut connection, 400, "blob $hash failed its hash check; not stored\n")?
         return
     }
-    server_reply(connection, 200, "stored $stored_count blobs\n")?
+    server_reply(mut connection, 200, "stored $stored_count blobs\n")?
 }
 
 // Receive a completed index for one set. Refuses while a running
@@ -532,28 +625,28 @@ priv fn server_put_batch(mut state: ServerState, mut connection: HttpConnection,
 // index must parse strictly and every referenced blob must
 // already be present and good, so a client cannot publish an
 // index pointing at blobs it never uploaded.
-priv fn server_receive_index(mut state: ServerState, mut connection: HttpConnection, request: HttpMessage, userid: str, set_name: str, stamp: str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+priv fn server_receive_index(mut state: ServerState, mut connection: HttpConnection, request: HttpMessage, userid: str, set_name: str, stamp: str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, tls.Error } {
     if !is_safe_instance_name(set_name) || !is_instance_stamp(stamp) {
-        server_reply(connection, 400, "unsafe set name or stamp\n")?
+        server_reply(mut connection, 400, "unsafe set name or stamp\n")?
         return
     }
     let running = InstanceRef { userid: userid.clone(), set_name: set_name.clone(), when: "running" }
     if std.sys.Fs.exists(index_path_for(state.store.destination, running))? {
-        server_reply(connection, 409, "a backup is already running for set $set_name\n")?
+        server_reply(mut connection, 409, "a backup is already running for set $set_name\n")?
         return
     }
     let instance = InstanceRef { userid: userid.clone(), set_name: set_name.clone(), when: stamp.clone() }
     if std.sys.Fs.exists(index_path_for(state.store.destination, instance))? {
-        server_reply(connection, 409, "instance $set_name.$stamp already exists\n")?
+        server_reply(mut connection, 409, "instance $set_name.$stamp already exists\n")?
         return
     }
     let .Some(index_text) = http_read_body_text(mut connection, request, false, largest_index_body)? else {
-        server_reply(connection, 400, "index body too large or not text\n")?
+        server_reply(mut connection, 400, "index body too large or not text\n")?
         return
     }
     let parsed = try parse_index_text(index_text)
     let .Ok(index) = parsed else {
-        server_reply(connection, 400, "index does not parse\n")?
+        server_reply(mut connection, 400, "index does not parse\n")?
         return
     }
     for entry in index.entries {
@@ -564,22 +657,22 @@ priv fn server_receive_index(mut state: ServerState, mut connection: HttpConnect
         if outcome is .Good {
             continue
         }
-        server_reply(connection, 409, "blob ${entry.hash} for ${entry.path} is missing or corrupt; upload blobs before the index\n")?
+        server_reply(mut connection, 409, "blob ${entry.hash} for ${entry.path} is missing or corrupt; upload blobs before the index\n")?
         return
     }
     std.sys.Fs.make_dir_all("${state.store.destination}/backups/$userid")?
     let unique_suffix = "${instance_stamp(std.sys.Clock.wall())}-${std.sys.Clock.now()}"
     write_index_with_stamp_mtime(state.store.destination, instance, stamp, index_text, unique_suffix)?
     write_index_with_stamp_mtime(state.store.destination, InstanceRef { userid: userid.clone(), set_name: set_name.clone(), when: "current" }, stamp, index_text, unique_suffix)?
-    server_reply(connection, 200, "backup $set_name.$stamp stored\n")?
+    server_reply(mut connection, 200, "backup $set_name.$stamp stored\n")?
 }
 
 // rm body: first line "yes" or "dry-run", optional set/when lines
 // "set <name>" / "when <when>", then one pattern per line. Scoped
 // to the authenticated user's instances.
-priv fn server_rm(mut state: ServerState, mut connection: HttpConnection, request: HttpMessage, userid: str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+priv fn server_rm(mut state: ServerState, mut connection: HttpConnection, request: HttpMessage, userid: str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, tls.Error } {
     let .Some(body) = http_read_body_text(mut connection, request, false, largest_control_body)? else {
-        server_reply(connection, 400, "bad rm body\n")?
+        server_reply(mut connection, 400, "bad rm body\n")?
         return
     }
     let options = server_command_options(state.store.destination, false)
@@ -605,21 +698,21 @@ priv fn server_rm(mut state: ServerState, mut connection: HttpConnection, reques
         }
     }
     if options.paths.is_empty() {
-        server_reply(connection, 400, "rm needs at least one pattern\n")?
+        server_reply(mut connection, 400, "rm needs at least one pattern\n")?
         return
     }
     let report = ""
     let exit_code = rm_entries_report(options, userid, mut report)?
-    server_reply(connection, if exit_code == 0 { 200 } else { 409 }, report)?
+    server_reply(mut connection, if exit_code == 0 { 200 } else { 409 }, report)?
 }
 
 // verify body: optional "set <name>", "when <when>", "verbose"
 // lines. No set means whole-store fsck. A named set is verified
 // under the authenticated user's instances; --when alone matches
 // every set of that user at that when, as locally.
-priv fn server_verify(mut state: ServerState, mut connection: HttpConnection, request: HttpMessage, userid: str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+priv fn server_verify(mut state: ServerState, mut connection: HttpConnection, request: HttpMessage, userid: str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, tls.Error } {
     let .Some(body) = http_read_body_text(mut connection, request, false, largest_control_body)? else {
-        server_reply(connection, 400, "bad verify body\n")?
+        server_reply(mut connection, 400, "bad verify body\n")?
         return
     }
     let options = server_command_options(state.store.destination, false)
@@ -643,7 +736,7 @@ priv fn server_verify(mut state: ServerState, mut connection: HttpConnection, re
     if options.set_name.is_none() && options.when.is_none() {
         let report = ""
         let exit_code = verify_report(options, mut report)?
-        server_reply(connection, if exit_code == 0 { 200 } else { 409 }, report)?
+        server_reply(mut connection, if exit_code == 0 { 200 } else { 409 }, report)?
         return
     }
     let instances = list_instances(state.store.destination)?
@@ -655,12 +748,12 @@ priv fn server_verify(mut state: ServerState, mut connection: HttpConnection, re
     }
     let selected = matching_instances(own_instances, options.set_name, .Some(when_or_current(options)))
     if selected.is_empty() {
-        server_reply(connection, 404, "no backup instance matches\n")?
+        server_reply(mut connection, 404, "no backup instance matches\n")?
         return
     }
     let report = ""
     let exit_code = verify_selected_instances(state.store, selected, options.verbose, mut report)?
-    server_reply(connection, if exit_code == 0 { 200 } else { 409 }, report)?
+    server_reply(mut connection, if exit_code == 0 { 200 } else { 409 }, report)?
 }
 
 test "allow entry matching" {

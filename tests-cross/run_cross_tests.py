@@ -1635,7 +1635,8 @@ class RunningServer:
     """One implementation's server over a store directory, with an
     auth.json requiring the test access key."""
 
-    def __init__(self, impl, destination, access_key="test-access-key"):
+    def __init__(self, impl, destination, access_key="test-access-key",
+                 scheme="http", extra_arguments=()):
         self.impl = impl
         self.destination = Path(destination)
         self.destination.mkdir(parents=True, exist_ok=True)
@@ -1644,12 +1645,13 @@ class RunningServer:
                                    "allow": ["127.0.0.1"]}}}))
         self.access_key = access_key
         self.port = free_port()
-        self.url = "http://127.0.0.1:%d/" % self.port
+        self.url = "%s://127.0.0.1:%d/" % (scheme, self.port)
         arguments = impl.command + ["server", str(self.destination),
                                     "--port", str(self.port),
                                     "--bind", "127.0.0.1"]
-        if impl.name == "node":
+        if impl.name == "node" and scheme == "http":
             arguments.append("--http")
+        arguments += [str(argument) for argument in extra_arguments]
         self.process = subprocess.Popen(
             arguments, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True)
@@ -1874,6 +1876,117 @@ def case_remote_v2_blood_client_blood_server(context, impls):
           % (local.stdout, local.stderr))
 
 
+
+def make_self_signed_cert(directory, stem):
+    """A self-signed server certificate (CA:FALSE leaf, usable as
+    its own trust anchor) and key, via openssl."""
+    cert = directory / (stem + "-cert.pem")
+    key = directory / (stem + "-key.pem")
+    completed = subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "ec",
+         "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+         "-keyout", str(key), "-out", str(cert), "-days", "365",
+         "-subj", "/CN=localhost",
+         "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+         "-addext", "basicConstraints=critical,CA:FALSE",
+         "-addext", "keyUsage=critical,digitalSignature",
+         "-addext", "extendedKeyUsage=serverAuth"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    check(completed.returncode == 0,
+          "openssl cert generation failed:\n%s" % completed.stderr)
+    return cert, key
+
+
+def case_remote_https(context, impls):
+    """https for both protocols: Blood client to a Blood server
+    with --tls-cert/--tls-key (v2) and to a Node --https server
+    (v1), verifying against --tls-ca. A wrong CA, the system
+    trust store (self-signed cert is not in it), and plain http
+    to the https port are all refused, with no fallback."""
+    if shutil.which("openssl") is None:
+        raise CaseSkip("openssl not available to make a test certificate")
+    blood = impls["blood"]
+    node = impls["node"]
+    root = context.fresh_dir("remote-https")
+    source = make_basic_source(root / "source")
+    cert, key = make_self_signed_cert(root, "server")
+    wrong_cert, _wrong_key = make_self_signed_cert(root, "wrong")
+    # Node's --cert is a filename prefix: <prefix>cert.pem and
+    # <prefix>key.pem, which the names above already match.
+    server = RunningServer(
+        blood, root / "destination", scheme="https",
+        extra_arguments=["--tls-cert", cert, "--tls-key", key])
+    try:
+        key_args = ["--access-key", server.access_key,
+                    "--tls-ca", str(cert)]
+        backup = blood.run(["backup", server.url, "--source", source,
+                            "--set-name", "test", "--require-v2"]
+                           + key_args)
+        check(backup.returncode == 0 and "v2" in backup.stderr,
+              "https v2 backup failed:\n%s\n%s"
+              % (backup.stdout, backup.stderr))
+        output = root / "restored"
+        restored = blood.run(["restore", server.url, "--set-name", "test",
+                              "--output", output] + key_args)
+        check(restored.returncode == 0,
+              "https v2 restore failed:\n%s\n%s"
+              % (restored.stdout, restored.stderr))
+        check_trees_match(source, output, "https v2 restore")
+        verified = blood.run(["verify", server.url] + key_args)
+        check(verified.returncode == 0 and "Damaged 0" in verified.stdout,
+              "https v2 verify failed:\n%s\n%s"
+              % (verified.stdout, verified.stderr))
+        wrong_ca = blood.run(
+            ["backup", server.url, "--source", source,
+             "--access-key", server.access_key,
+             "--tls-ca", str(wrong_cert)])
+        check(wrong_ca.returncode != 0
+              and "TLS handshake failed" in wrong_ca.stderr
+              and "not falling back" in wrong_ca.stderr,
+              "wrong --tls-ca should be refused without fallback:\n%s\n%s"
+              % (wrong_ca.stdout, wrong_ca.stderr))
+        system_roots = blood.run(
+            ["list", server.url, "--access-key", server.access_key])
+        check(system_roots.returncode != 0
+              and "TLS handshake failed" in system_roots.stderr,
+              "self-signed cert should fail system-root verification:\n%s\n%s"
+              % (system_roots.stdout, system_roots.stderr))
+        plain = blood.run(
+            ["list", "http://127.0.0.1:%d/" % server.port,
+             "--access-key", server.access_key])
+        check(plain.returncode != 0,
+              "plain http to an https server should fail:\n%s\n%s"
+              % (plain.stdout, plain.stderr))
+        # The server survived every refused handshake above.
+        still_up = blood.run(["list", server.url] + key_args)
+        check(still_up.returncode == 0,
+              "https server did not survive refused handshakes:\n%s\n%s"
+              % (still_up.stdout, still_up.stderr))
+    finally:
+        server.stop()
+    node_server = RunningServer(
+        node, root / "node-destination", scheme="https",
+        extra_arguments=["--https", "--cert", str(root / "server-")])
+    try:
+        key_args = ["--access-key", node_server.access_key,
+                    "--tls-ca", str(cert)]
+        backup = blood.run(["backup", node_server.url, "--source", source,
+                            "--set-name", "test"] + key_args)
+        check(backup.returncode == 0 and "v1" in backup.stderr,
+              "https v1 backup failed:\n%s\n%s"
+              % (backup.stdout, backup.stderr))
+        output = root / "node-restored"
+        restored = blood.run(["restore", node_server.url,
+                              "--set-name", "test",
+                              "--output", output] + key_args)
+        check(restored.returncode == 0,
+              "https v1 restore failed:\n%s\n%s"
+              % (restored.stdout, restored.stderr))
+        check_trees_match(source, output, "https v1 restore")
+    finally:
+        node_server.stop()
+
+
 # --------------------------------------------------------------------------
 # Case registry and runner
 # --------------------------------------------------------------------------
@@ -1946,6 +2059,8 @@ CASES = [
      case_remote_v1_blood_client_node_server),
     ("remote v2 blood client blood server", "remote",
      case_remote_v2_blood_client_blood_server),
+    ("remote https blood and node servers", "remote",
+     case_remote_https),
 ]
 
 # Cases where an implementation is known to diverge from the manual /

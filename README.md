@@ -372,7 +372,8 @@ tests-cross/README.md.)
 ## Known gaps vs Node ddb
 
 - Symlinks and special files are skipped (counted), as in Node ddb.
-- No TLS: remote is HTTP only, trusted networks (phase 6 below).
+- TLS is 1.3 only (Blood's tls packages); a peer offering
+  only TLS 1.2 is refused. See phase 6 below.
   No hash-v3/v4 (never).
 - `current` is a copy of the newest index, not a hard link.
 - Sizes are written in full; Node ddb's `size|0` truncates above 2 GiB in the
@@ -518,9 +519,52 @@ ddb clean   http://backuphost:4444/ --yes --access-key KEY    # delete
 ddb rm      http://backuphost:4444/ 'sub/*' --access-key KEY  # preview
 ```
 
-**HTTP only, no TLS yet: trusted networks only.** Access keys and
-session tokens cross the wire in clear. An `https://` destination
-is refused rather than silently downgraded.
+**https (TLS 1.3) is supported for both protocols.** Give the
+server a certificate chain and key, both or neither, and it
+speaks only https; point the client at an `https://` URL:
+
+```sh
+ddb server /srv/backups --port 4444 --bind 0.0.0.0 \
+    --tls-cert cert.pem --tls-key key.pem
+ddb backup https://backuphost:4444/ --source ~/Documents \
+    --access-key KEY --tls-ca cert.pem
+```
+
+The client verifies the server certificate for the host in the
+URL against the system trust store, or against `--tls-ca FILE`
+(a PEM bundle: a self-signed server certificate, or a private
+CA) when given. Verification failure is final — the actual
+reason is printed (unknown issuer, name mismatch) and there is
+no fall back to plain HTTP and no accept-any-certificate
+option. `--tls-ca` with a plain `http://` URL is an error, as
+is giving only one of `--tls-cert`/`--tls-key`. A Node server
+started with `--https` works too, over v1; Node's own client
+verifies against the system store only, so a self-signed Blood
+server needs a publicly trusted certificate for Node clients
+(or `NODE_EXTRA_CA_CERTS`).
+
+For a self-signed home server, the certificate must be a leaf
+(`CA:FALSE`) with the host name/IP in its SANs; the same file
+then serves as the client's `--tls-ca` anchor:
+
+```sh
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 \
+  -nodes -keyout key.pem -out cert.pem -days 365 \
+  -subj /CN=backuphost \
+  -addext subjectAltName=DNS:backuphost,IP:192.168.1.10 \
+  -addext basicConstraints=critical,CA:FALSE \
+  -addext keyUsage=critical,digitalSignature \
+  -addext extendedKeyUsage=serverAuth
+```
+
+Plain `http://` remains available for trusted networks, access
+keys and session tokens in clear, exactly as Node ddb over
+http. TLS itself is Blood's own `tls`/`tls.io` packages —
+early pre-alpha and unaudited, like Blood itself (see the
+warning at the top). It is TLS 1.3 only. Building now fetches
+those two packages at the locked version (`package.lock`);
+`blood build` needs them in the package cache, fetched by
+`blood pkg lock`/`blood pkg fetch` with network access once.
 
 Auth reuses Node ddb's `auth.json` shape, so an existing Node
 server's file carries over, but fails closed where Node fails
@@ -583,9 +627,9 @@ batch-shaped requests make that a non-issue for backups, and
 concurrent clients queue on the listen backlog. Hash, set and
 stamp names are validated strictly before they touch a path,
 control bodies are size-capped, and blobs stream both ways —
-the HTTP layer is hand-rolled over raw sockets (`http.blood`)
-because Blood's http package cannot stream an upload, and no
-blob is ever held whole in RAM.
+the HTTP layer is hand-rolled over raw sockets (`http.blood`,
+plain or TLS-wrapped) because Blood's http package cannot
+stream an upload, and no blob is ever held whole in RAM.
 
 Cross-suite after the change: 65 passed, 12 known Node divergences, 0 failed, including Blood client
 against a real Node server (v1) and against a Blood server

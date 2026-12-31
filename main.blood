@@ -10,11 +10,14 @@ ddb (Blood rewrite, hash-v5)
   ddb cat     DEST [--set-name NAME] [--when current|STAMP] PATH...
   ddb clean   DEST [--dry-run] [--yes]
   ddb rm      DEST [--set-name NAME] [--when current|STAMP|all] [--dry-run] [--yes] PATH...
-  ddb server  DEST [--port PORT] [--bind ADDRESS]
+  ddb server  DEST [--port PORT] [--bind ADDRESS] [--tls-cert FILE --tls-key FILE]
 
-DEST is a local directory or http://host:port/ for a remote server.
-Remote commands take --access-key KEY; --require-v2 refuses to fall
-back to the Node ddb (v1) protocol. clean and rm preview by default
+DEST is a local directory or http://host:port/ / https://host:port/
+for a remote server. Remote commands take --access-key KEY;
+--require-v2 refuses to fall back to the Node ddb (v1) protocol.
+https verifies the server certificate against the system trust
+store, or against --tls-ca FILE (a PEM bundle, e.g. a self-signed
+server certificate) when given. clean and rm preview by default
 and only delete with --yes.
 """
 }
@@ -54,6 +57,12 @@ pub struct Options {
     // Server: listen port and bind address.
     pub port: u64
     pub bind_address: str
+    // TLS: server certificate chain and private key PEM files
+    // (--tls-cert/--tls-key, both or neither), and the client's
+    // trust bundle (--tls-ca; empty means the system trust store).
+    pub tls_cert_path: str
+    pub tls_key_path: str
+    pub tls_ca_path: str
 }
 
 // .None means the arguments were not understood: an unknown flag, a flag
@@ -81,6 +90,9 @@ pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
         require_v2: false,
         port: 4444,
         bind_address: "0.0.0.0",
+        tls_cert_path: "",
+        tls_key_path: "",
+        tls_ca_path: "",
     }
     let argument_index: u64 = 0
     while argument_index < arguments.len() {
@@ -158,6 +170,9 @@ pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
                 "--include" => options.filter_rules.push(include_rule(flag_value)),
                 "--access-key" => options.access_key = flag_value.clone(),
                 "--bind" => options.bind_address = flag_value.clone(),
+                "--tls-cert" => options.tls_cert_path = flag_value.clone(),
+                "--tls-key" => options.tls_key_path = flag_value.clone(),
+                "--tls-ca" => options.tls_ca_path = flag_value.clone(),
                 "--port" => {
                     let .Some(port) = parse_count(flag_value) else { return .None }
                     if port == 0 || port > 65535 {
@@ -212,7 +227,7 @@ pub fn when_or_current(options: Options) -> str {
     "current"
 }
 
-pub fn run(arguments: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, OwnershipSys, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Env, std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+pub fn run(arguments: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, OwnershipSys, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Env, std.os.Libc, std.sys.Clock, std.sys.Stdio, std.sys.TlsRoots } fails { std.sys.IoError, std.Malformed, std.os.Errno, tls.Error } {
     let .Some(options) = parse_args(arguments) else {
         std.sys.Stdio.eprintln(usage())
         return 2
@@ -289,7 +304,7 @@ pub fn run(arguments: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, Ownersh
     2
 }
 
-pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std.os.Errno, tls.Error } {
     // FsSys and OwnershipSys are the FFI services behind recording
     // and restoring uid/gid (ownership.blood); on Windows both are
     // provided but never called, ownership being skipped there.
