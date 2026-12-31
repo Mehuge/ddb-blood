@@ -3,7 +3,9 @@ namespace ddb_blood
 pub fn usage() -> str {
     """
 ddb (Blood rewrite, hash-v5)
-  ddb backup  DEST --source SRC [--set-name NAME] [--exclude PATTERN] [--include PATTERN]... [--deep-scan] [--check-hash] [--verbose] [--terse]
+  ddb backup  DEST --source SRC [--source SRC]... [--set-name NAME] [--exclude PATTERN] [--include PATTERN]... [--comment TEXT] [--deep-scan] [--check-hash] [--verbose] [--terse]
+               --exclude/--include after a --source apply to that source only;
+               before any --source they apply to every source
   ddb restore DEST [--output DIR] [--force] [--set-name NAME] [--when current|STAMP] [--exclude PATTERN] [--include PATTERN]... [--verbose]
   ddb verify  DEST [--set-name NAME] [--when current|STAMP] [--verbose]
   ddb list    DEST [--set-name NAME] [--when current|STAMP] [--exclude PATTERN] [--include PATTERN]...
@@ -22,9 +24,19 @@ and only delete with --yes.
 """
 }
 
+// One --source of a backup, with the --exclude/--include rules
+// that followed it on the command line. Rules given before any
+// --source are global (Options.global_filter_rules) and are
+// prepended to each source's own rules, as in Node ddb.
+pub struct BackupSource {
+    pub source_dir: str
+    pub filter_rules: Vec<FilterRule>
+}
+
 pub struct Options {
     pub command: str
-    pub source_dir: str
+    pub sources: Vec<BackupSource>
+    pub global_filter_rules: Vec<FilterRule>
     pub destination: str
     pub output_dir: str
     // .None means the flag was not given at all, which is not the
@@ -52,6 +64,9 @@ pub struct Options {
     // given; a v2 server always requires one, a Node server only
     // when its auth.json exists), and --require-v2, which refuses
     // the loud fallback to Node's v1 protocol.
+    // Backup comment (--comment), written as a "# text" line
+    // after the index header, as in Node ddb. Empty means none.
+    pub comment: str
     pub access_key: str
     pub require_v2: bool
     // Server: listen port and bind address.
@@ -72,7 +87,8 @@ pub struct Options {
 pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
     let options = Options {
         command: "",
-        source_dir: "",
+        sources: [],
+        global_filter_rules: [],
         destination: "",
         output_dir: "",
         set_name: .None,
@@ -86,6 +102,7 @@ pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
         force: false,
         yes: false,
         dry_run: false,
+        comment: "",
         access_key: "",
         require_v2: false,
         port: 4444,
@@ -159,15 +176,16 @@ pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
                 consumed = 2
             }
             match flag_name {
-                "--source" => options.source_dir = flag_value.clone(),
-                "--from" => options.source_dir = flag_value.clone(),
+                "--source" => options.sources.push(BackupSource { source_dir: flag_value.clone(), filter_rules: [] }),
+                "--from" => options.sources.push(BackupSource { source_dir: flag_value.clone(), filter_rules: [] }),
                 "--dest" => options.destination = flag_value.clone(),
                 "--to" => options.destination = flag_value.clone(),
                 "--output" => options.output_dir = flag_value.clone(),
                 "--set-name" => options.set_name = .Some(flag_value.clone()),
                 "--when" => options.when = .Some(flag_value.clone()),
-                "--exclude" => options.filter_rules.push(exclude_rule(flag_value)),
-                "--include" => options.filter_rules.push(include_rule(flag_value)),
+                "--exclude" => add_filter_rule(mut options, move exclude_rule(flag_value)),
+                "--include" => add_filter_rule(mut options, move include_rule(flag_value)),
+                "--comment" => options.comment = flag_value.clone(),
                 "--access-key" => options.access_key = flag_value.clone(),
                 "--bind" => options.bind_address = flag_value.clone(),
                 "--tls-cert" => options.tls_cert_path = flag_value.clone(),
@@ -195,8 +213,8 @@ pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
             argument_index += 1
             continue
         }
-        if options.command == "backup" && options.source_dir.is_empty() {
-            options.source_dir = argument.clone()
+        if options.command == "backup" && options.sources.is_empty() {
+            options.sources.push(BackupSource { source_dir: argument.clone(), filter_rules: [] })
             argument_index += 1
             continue
         }
@@ -208,6 +226,20 @@ pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
         return .None
     }
     .Some(options)
+}
+
+// A --exclude/--include rule belongs to the most recent --source,
+// or to every source when it came before any --source, as in
+// Node ddb. It is also kept in the flat filter_rules list, which
+// is what restore and list use (they have no sources).
+pub fn add_filter_rule(mut options: Options, move rule: FilterRule) {
+    options.filter_rules.push(rule.clone())
+    if options.sources.is_empty() {
+        options.global_filter_rules.push(move rule)
+        return
+    }
+    let last_source_index = options.sources.len() - 1
+    options.sources[last_source_index].filter_rules.push(move rule)
 }
 
 // The set a command acts on when --set-name was not given, for the
@@ -247,11 +279,11 @@ pub fn run(arguments: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, Ownersh
         return serve(options)?
     }
     if options.command == "backup" {
-        if options.source_dir.is_empty() || options.destination.is_empty() {
+        if options.sources.is_empty() || options.destination.is_empty() {
             std.sys.Stdio.eprintln("error: backup needs DEST --source SRC")
             return 2
         }
-        return backup(options.source_dir, options.destination, set_name_or_default(options), move options.filter_rules, BackupFlags {
+        return backup(options.sources, options.global_filter_rules, options.destination, set_name_or_default(options), options.comment, BackupFlags {
             deep_scan: options.deep_scan,
             verbose: options.verbose,
             terse: options.terse,
@@ -316,7 +348,10 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
 test "parse args" {
     let .Some(options) = parse_args(["backup", "/dest", "--source", "/src", "--exclude", "*.log", "--include", "keep.log", "--deep-scan", "--verbose", "--terse", "--check-hash", "--force"]) else { assert false }
     assert options.command == "backup"
-    assert options.source_dir == "/src"
+    assert options.sources.len() == 1
+    assert options.sources[0].source_dir == "/src"
+    assert options.sources[0].filter_rules.len() == 2
+    assert options.global_filter_rules.is_empty()
     assert options.destination == "/dest"
     assert options.output_dir == ""
     assert options.set_name.is_none()
@@ -346,11 +381,12 @@ test "parse args rejects nonsense" {
 test "parse args positional and aliases" {
     let .Some(positional) = parse_args(["backup", "/dest", "/src"]) else { assert false }
     assert positional.destination == "/dest"
-    assert positional.source_dir == "/src"
+    assert positional.sources.len() == 1
+    assert positional.sources[0].source_dir == "/src"
     let .Some(aliased) = parse_args(["verify", "--to", "/dest"]) else { assert false }
     assert aliased.destination == "/dest"
     let .Some(legacy) = parse_args(["backup", "--from", "/src", "--dest", "/dest"]) else { assert false }
-    assert legacy.source_dir == "/src"
+    assert legacy.sources[0].source_dir == "/src"
     assert legacy.destination == "/dest"
 }
 
@@ -382,4 +418,34 @@ test "parse args set-name and when presence" {
     assert clean.yes
     assert !clean.dry_run
     assert parse_args(["clean", "/dest", "extra"]).is_none()
+}
+
+test "parse args multiple sources" {
+    // Rules before any --source are global; rules after one
+    // belong to that source only, as in Node ddb.
+    let .Some(options) = parse_args(["backup", "/dest", "--exclude", "*.tmp", "--source", "/a", "--exclude", "node_modules", "--source", "/b", "--include", "keep.log"]) else { assert false }
+    assert options.sources.len() == 2
+    assert options.sources[0].source_dir == "/a"
+    assert options.sources[1].source_dir == "/b"
+    assert options.global_filter_rules.len() == 1
+    assert options.global_filter_rules[0].pattern == "*.tmp"
+    assert options.sources[0].filter_rules.len() == 1
+    assert options.sources[0].filter_rules[0].pattern == "node_modules"
+    assert options.sources[1].filter_rules.len() == 1
+    assert options.sources[1].filter_rules[0].include
+    // Effective rules: global first, then the source's own.
+    let rules_a = effective_rules(options.global_filter_rules, options.sources[0].filter_rules)
+    assert rules_a.len() == 2
+    assert rules_a[0].pattern == "*.tmp"
+    assert rules_a[1].pattern == "node_modules"
+    let rules_b = effective_rules(options.global_filter_rules, options.sources[1].filter_rules)
+    assert rules_b.len() == 2
+    assert rules_b[1].pattern == "keep.log"
+}
+
+test "parse args comment" {
+    let .Some(options) = parse_args(["backup", "/dest", "--source", "/src", "--comment", "Before refactor"]) else { assert false }
+    assert options.comment == "Before refactor"
+    let .Some(bare) = parse_args(["backup", "/dest", "--source", "/src"]) else { assert false }
+    assert bare.comment == ""
 }

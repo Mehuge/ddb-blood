@@ -430,7 +430,7 @@ pub struct RemoteBackupRun {
 // The previous instance's entries, for hash reuse and indicators,
 // from Node's /restore/get (which returns SOURCE plus entry
 // lines). No previous backup is a 503 there, not an error here.
-priv fn remote_previous_entries(session: RemoteSession, set_name: str, source_dir: str) -> (bool, str, Map<str, Entry>) needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, tls.Tls } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
+priv fn remote_previous_entries(session: RemoteSession, set_name: str) -> (bool, str, Map<str, Entry>) needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, tls.Tls } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
     let entries: Map<str, Entry> = Map.new()
     let reply = remote_request(session, "POST", "/restore/get/${url_segment(set_name)}/current", .Some("{\"filters\":[]}"))?
     let .Some(index_reply) = reply else { return (false, "", entries) }
@@ -438,11 +438,8 @@ priv fn remote_previous_entries(session: RemoteSession, set_name: str, source_di
         return (false, "", entries)
     }
     let index = parse_index_text(index_reply.body)?
-    if normalized_path(index.source_root) != normalized_path(source_dir) {
-        return (true, "", entries)
-    }
     for entry in index.entries {
-        entries.insert("${entry.kind}:${entry.path}", entry.clone())
+        entries.insert(previous_entry_key(entry.source_root, entry.kind, entry.path), entry.clone())
     }
     // Previous backup time is unknown over v1 (current has no
     // stamp); an empty time makes the mtime guard in
@@ -460,7 +457,7 @@ priv fn remote_backup_v1(options: Options, session: RemoteSession) -> u8 needs {
         return 2
     }
     let started_at = std.sys.Clock.now()
-    let (has_previous_backup, previous_backup_time, previous_entries) = remote_previous_entries(session, set_name, options.source_dir)?
+    let (has_previous_backup, previous_backup_time, previous_entries) = remote_previous_entries(session, set_name)?
     let create_reply = remote_request(session, "GET", "/backup/create/${url_segment(set_name)}", .None)?
     let .Some(created) = create_reply else {
         std.sys.Stdio.eprintln("error: cannot reach ${session.destination.display}")
@@ -470,11 +467,19 @@ priv fn remote_backup_v1(options: Options, session: RemoteSession) -> u8 needs {
         std.sys.Stdio.eprintln("error: server refused to start backup for set $set_name (${created.status} ${created.reason})")
         return 1
     }
+    if options.sources.is_empty() {
+        std.sys.Stdio.eprintln("error: backup needs --source SRC")
+        return 2
+    }
+    if !comment_is_safe(options.comment) {
+        std.sys.Stdio.eprintln("error: --comment must be a single line")
+        return 2
+    }
     let run = RemoteBackupRun {
         session: clone_session(session),
-        source_dir: options.source_dir.clone(),
+        source_dir: "",
         set_name: set_name.clone(),
-        filter_rules: options.filter_rules.clone(),
+        filter_rules: [],
         deep_scan: options.deep_scan,
         verbose: options.verbose,
         terse: options.terse,
@@ -486,15 +491,34 @@ priv fn remote_backup_v1(options: Options, session: RemoteSession) -> u8 needs {
     }
     defer close_session(move run.session)
     if !options.terse {
-        std.sys.Stdio.eprintln("Backing up ${options.source_dir} to ${session.destination.display} (set $set_name, v1)...")
-    }
-    let source_reply = remote_request(session, "POST", "/backup/log/${url_segment(set_name)}/source", .Some(std.json.encode(options.source_dir)))?
-    if !reply_ok(source_reply) {
-        std.sys.Stdio.eprintln("error: server refused the backup source entry")
-        return 1
+        let source_list = source_dirs_text(options.sources)
+        std.sys.Stdio.eprintln("Backing up $source_list to ${session.destination.display} (set $set_name, v1)...")
     }
     let stats = new_stats()
-    remote_walk_v1(options.source_dir, "", mut run, mut stats)?
+    if !options.comment.is_empty() {
+        // Node's client never sends the comment over v1 (the
+        // server writes its own placeholder); the log endpoint
+        // accepts a COMMENT entry, so send the real one before
+        // the first SOURCE, where a local backup puts it.
+        let comment_json = "{\"type\":\"COMMENT\",\"comment\":${std.json.encode(options.comment)}}"
+        let comment_reply = remote_request(session, "POST", "/backup/log/${url_segment(set_name)}/entry", .Some(comment_json))?
+        if !reply_ok(comment_reply) {
+            std.sys.Stdio.eprintln("error: server refused the backup comment")
+            return 1
+        }
+    }
+    // One SOURCE log entry per source, as Node's client sends:
+    // the server appends each to the running index.
+    for source in options.sources {
+        run.source_dir = source.source_dir.clone()
+        run.filter_rules = effective_rules(options.global_filter_rules, source.filter_rules)
+        let source_reply = remote_request(session, "POST", "/backup/log/${url_segment(set_name)}/source", .Some(std.json.encode(source.source_dir)))?
+        if !reply_ok(source_reply) {
+            std.sys.Stdio.eprintln("error: server refused the backup source entry")
+            return 1
+        }
+        remote_walk_v1(source.source_dir, "", mut run, mut stats)?
+    }
     let elapsed_ms = (std.sys.Clock.now() - started_at) / 1000000
     let finish_reply = remote_request(session, "POST", "/backup/finish/${url_segment(set_name)}", .Some("OK ${stats_json(stats, elapsed_ms)}"))?
     if !reply_ok(finish_reply) {
@@ -534,7 +558,7 @@ priv fn remote_walk_v1(directory: str, relative_path: str, mut run: RemoteBackup
         path: relative_path.clone(),
     })?
     if run.verbose {
-        let modified_indicator = directory_modified_indicator(run.has_previous_backup, run.previous_entries.lookup("D:$relative_path"), directory_mtime, run.previous_backup_time)
+        let modified_indicator = directory_modified_indicator(run.has_previous_backup, run.previous_entries.lookup(previous_entry_key(run.source_dir, "D", relative_path)), directory_mtime, run.previous_backup_time)
         std.sys.Stdio.write_out("$modified_indicator- ${join_path(run.source_dir, relative_path)}\n")?
     }
     let directory_entries = std.sys.Fs.list(directory)?
@@ -584,7 +608,7 @@ priv fn remote_backup_file_v1(file_path: str, relative_path: str, mut run: Remot
     let file_size = file_stat.len
     let file_ctime = iso_millis(file_stat.changed)
     let file_mtime = iso_millis(file_stat.modified)
-    let previous_entry = run.previous_entries.lookup("F:$relative_path")
+    let previous_entry = run.previous_entries.lookup(previous_entry_key(run.source_dir, "F", relative_path))
     let content_hash = ""
     let newly_stored = false
     if get_reusable_hash(previous_entry, file_size, file_ctime, file_mtime, run.previous_backup_time, run.check_hash) is .Some(reused_hash) {
@@ -795,18 +819,19 @@ pub fn remote_restore_index(options: Options, session: RemoteSession, index: Ind
     let restored_count: u64 = 0
     let unchanged_count: u64 = 0
     let corrupt_count: u64 = 0
-    let directory_entries: Vec<Entry> = []
+    let directory_entries: Vec<RestoredDirectory> = []
     for entry in index.entries {
         if path_is_ignored(entry.path, entry.kind == "D", options.filter_rules) {
             continue
         }
-        let target_path = join_path(output_root, entry.path)
+        let entry_output_root = restore_output_root(options.output_dir, entry.source_root, options.force) ?? output_root
+        let target_path = join_path(entry_output_root, entry.path)
         if entry.kind == "D" {
             if options.verbose {
                 std.sys.Stdio.write_out("$target_path\n")?
             }
             std.sys.Fs.make_dir_all(target_path)?
-            directory_entries.push(entry.clone())
+            directory_entries.push(RestoredDirectory { entry: entry.clone(), target_path: target_path.clone() })
             continue
         }
         // Skip unchanged, as locally: same size and hash already
@@ -825,7 +850,7 @@ pub fn remote_restore_index(options: Options, session: RemoteSession, index: Ind
         }
         let parent = parent_path(entry.path)
         if !parent.is_empty() {
-            std.sys.Fs.make_dir_all(join_path(output_root, parent))?
+            std.sys.Fs.make_dir_all(join_path(entry_output_root, parent))?
         }
         let blob_temp_path = "$target_path.ddb-blob-$unique_suffix"
         let partial_path = "$target_path.ddb-partial-$unique_suffix"
@@ -856,8 +881,8 @@ pub fn remote_restore_index(options: Options, session: RemoteSession, index: Ind
     let directories_remaining = directory_entries.len()
     while directories_remaining > 0 {
         directories_remaining -= 1
-        let directory_entry = directory_entries[directories_remaining]
-        apply_entry_ownership_mode_and_mtime(join_path(output_root, directory_entry.path), directory_entry, true)?
+        let restored_directory = directory_entries[directories_remaining]
+        apply_entry_ownership_mode_and_mtime(restored_directory.target_path, restored_directory.entry, true)?
     }
     std.sys.Stdio.write_out("Restored $restored_count files to $output_root, $unchanged_count unchanged, $corrupt_count corrupt.\n")?
     if corrupt_count > 0 {
@@ -1041,7 +1066,7 @@ priv fn remote_backup_v2(options: Options, session: RemoteSession) -> u8 needs {
         std.sys.Stdio.eprintln("error: unsafe set name $set_name")
         return 2
     }
-    if options.source_dir.is_empty() {
+    if options.sources.is_empty() {
         std.sys.Stdio.eprintln("error: backup needs --source SRC")
         return 2
     }
@@ -1055,15 +1080,13 @@ priv fn remote_backup_v2(options: Options, session: RemoteSession) -> u8 needs {
         // current has no stamp of its own; far-future sentinel, as
         // over v1, so reuse rests on exact metadata match.
         previous_backup_time = "9999-12-31T23:59:59.999Z"
-        if normalized_path(index.source_root) == normalized_path(options.source_dir) {
-            for entry in index.entries {
-                previous_entries.insert("${entry.kind}:${entry.path}", entry.clone())
-            }
+        for entry in index.entries {
+            previous_entries.insert(previous_entry_key(entry.source_root, entry.kind, entry.path), entry.clone())
         }
     }
     let run = RemoteBackupRunV2 {
-        source_dir: options.source_dir.clone(),
-        filter_rules: options.filter_rules.clone(),
+        source_dir: "",
+        filter_rules: [],
         deep_scan: options.deep_scan,
         verbose: options.verbose,
         terse: options.terse,
@@ -1074,11 +1097,24 @@ priv fn remote_backup_v2(options: Options, session: RemoteSession) -> u8 needs {
         candidates: Map.new(),
     }
     if !options.terse {
-        std.sys.Stdio.eprintln("Backing up ${options.source_dir} to ${session.destination.display} (set $set_name, v2)...")
+        let source_list = source_dirs_text(options.sources)
+        std.sys.Stdio.eprintln("Backing up $source_list to ${session.destination.display} (set $set_name, v2)...")
     }
-    let index_text = "V2 type mode ctime mtime - size hash variant path\nSOURCE ${format_source_root(options.source_dir)}\n"
+    if !comment_is_safe(options.comment) {
+        std.sys.Stdio.eprintln("error: --comment must be a single line")
+        return 2
+    }
+    let index_text = "V2 type mode ctime mtime - size hash variant path\n"
+    if !options.comment.is_empty() {
+        index_text.push("# ${options.comment}\n")
+    }
     let stats = new_stats()
-    remote_walk_v2(options.source_dir, "", mut run, mut stats, mut index_text)?
+    for source in options.sources {
+        run.source_dir = source.source_dir.clone()
+        run.filter_rules = effective_rules(options.global_filter_rules, source.filter_rules)
+        index_text.push("SOURCE ${format_source_root(source.source_dir)}\n")
+        remote_walk_v2(source.source_dir, "", mut run, mut stats, mut index_text)?
+    }
     // Batch has: one request for every candidate blob. The server
     // answers with the missing-or-corrupt subset.
     let has_body = ""
@@ -1149,7 +1185,7 @@ priv fn remote_walk_v2(directory: str, relative_path: str, mut run: RemoteBackup
         path: relative_path.clone(),
     })
     if run.verbose {
-        let modified_indicator = directory_modified_indicator(run.has_previous_backup, run.previous_entries.lookup("D:$relative_path"), directory_mtime, run.previous_backup_time)
+        let modified_indicator = directory_modified_indicator(run.has_previous_backup, run.previous_entries.lookup(previous_entry_key(run.source_dir, "D", relative_path)), directory_mtime, run.previous_backup_time)
         std.sys.Stdio.write_out("$modified_indicator- ${join_path(run.source_dir, relative_path)}\n")?
     }
     let directory_entries = std.sys.Fs.list(directory)?
@@ -1199,7 +1235,7 @@ priv fn remote_backup_file_v2(file_path: str, relative_path: str, mut run: Remot
     let file_size = file_stat.len
     let file_ctime = iso_millis(file_stat.changed)
     let file_mtime = iso_millis(file_stat.modified)
-    let previous_entry = run.previous_entries.lookup("F:$relative_path")
+    let previous_entry = run.previous_entries.lookup(previous_entry_key(run.source_dir, "F", relative_path))
     let content_hash = ""
     if get_reusable_hash(previous_entry, file_size, file_ctime, file_mtime, run.previous_backup_time, run.check_hash) is .Some(reused_hash) {
         content_hash = reused_hash

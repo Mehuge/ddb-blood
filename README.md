@@ -34,6 +34,20 @@ blood run -- verify  /tmp/ddb-dest
 blood run -- restore /tmp/ddb-dest --output /tmp/ddb-out
 ```
 
+Multiple sources in one backup set, as in Node ddb: repeat
+`--source`. `--exclude`/`--include` after a `--source` apply to
+that source only; before any `--source` they apply to every
+source (global rules first, then the source's own, so a
+per-source rule wins). The index holds one `SOURCE` section per
+source, paths relative to that section's root, stats combined;
+identical content across sources is stored once. Restore with
+`--output` merges every section under that directory, as Node
+does; `--force` restores each section to its own source root.
+`--comment TEXT` attaches a comment to the instance, written as
+a `# TEXT` line after the index header (single line only; Node
+ddb currently writes `# undefined` there, a bug in its
+writeCommentEntry call, which this reads tolerantly).
+
 Options: `--set-name NAME`, `--when current|STAMP`
 (restore/verify/list/cat/rm), `--exclude PATTERN` /
 `--include PATTERN` (repeatable, interleaved in argument order;

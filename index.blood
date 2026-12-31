@@ -20,6 +20,11 @@ pub struct Entry {
     pub hash: str
     pub variant: u64
     pub path: str
+    // The SOURCE root this entry sits under, when read from an
+    // index: a multi-source backup writes one SOURCE section per
+    // source, paths relative to that section's root. Empty when
+    // the entry was built locally or the index recorded no root.
+    pub source_root: str = ""
 }
 
 pub fn format_entry(entry: Entry) -> str {

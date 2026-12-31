@@ -434,6 +434,131 @@ def case_excludes_and_include_override(context, impl):
           % (impl.name, sorted(restored_files)))
 
 
+
+def make_multi_sources(case_dir):
+    """Two sources: identical shared.txt (dedup), a .log in each
+    (per-source exclude isolation), a .tmp in each (global
+    exclude)."""
+    source_a = case_dir / "source-a"
+    source_b = case_dir / "source-b"
+    write_file(source_a / "shared.txt", "same content\n")
+    write_file(source_b / "shared.txt", "same content\n")
+    write_file(source_a / "only-a.txt", "a\n")
+    write_file(source_b / "only-b.txt", "b\n")
+    write_file(source_a / "skip.log", "excluded in a\n")
+    write_file(source_b / "keep.log", "kept in b\n")
+    write_file(source_a / "x.tmp", "globally excluded\n")
+    write_file(source_b / "x.tmp", "globally excluded\n")
+    return source_a, source_b
+
+
+def multi_source_backup(impl, destination, source_a, source_b):
+    impl.run_expect_success([
+        "backup", destination, "--set-name", "default",
+        "--exclude", "*.tmp",
+        "--source", source_a, "--exclude", "*.log",
+        "--source", source_b,
+    ], "multi-source backup")
+
+
+def check_multi_source_index(destination, source_a, source_b, what):
+    index_text = (Path(destination) / "backups" / "default.current").read_text(
+        encoding="utf-8")
+    source_lines = [line for line in index_text.splitlines()
+                    if line.startswith("SOURCE ")]
+    check(len(source_lines) == 2,
+          "%s: expected 2 SOURCE lines, got %r" % (what, source_lines))
+    entries = read_index_entries(destination)
+    file_paths = sorted(e["path"] for e in entries if e["kind"] == "F")
+    check(file_paths == ["keep.log", "only-a.txt", "only-b.txt",
+                         "shared.txt", "shared.txt"],
+          "%s: index files %s" % (what, file_paths))
+    # shared.txt stored once: 4 distinct contents, 4 blobs.
+    check(len(blob_files(destination)) == 4,
+          "%s: expected 4 blobs (dedup), got %d"
+          % (what, len(blob_files(destination))))
+
+
+def check_multi_source_restore(impl, destination, restored, what):
+    impl.restore(destination, restored)
+    restored_files, _ = tree_snapshot(restored)
+    check(sorted(restored_files) == ["keep.log", "only-a.txt",
+                                     "only-b.txt", "shared.txt"],
+          "%s: restored %s" % (what, sorted(restored_files)))
+    check((Path(restored) / "keep.log").read_text() == "kept in b\n",
+          "%s: keep.log content" % what)
+
+
+def case_multiple_sources(context, impl):
+    case_dir = context.fresh_dir("multi-source-" + impl.name)
+    source_a, source_b = make_multi_sources(case_dir)
+    destination = case_dir / "destination"
+    multi_source_backup(impl, destination, source_a, source_b)
+    check_multi_source_index(destination, source_a, source_b,
+                             "multi-source (%s)" % impl.name)
+    impl.verify_expect_clean(destination)
+    check_multi_source_restore(impl, destination, case_dir / "restored",
+                               "multi-source (%s)" % impl.name)
+    # Second backup reuses per-source previous entries and
+    # stores nothing new.
+    multi_source_backup(impl, destination, source_a, source_b)
+    check(len(blob_files(destination)) == 4,
+          "multi-source second backup (%s) stored new blobs" % impl.name)
+    impl.verify_expect_clean(destination)
+
+
+def case_cross_multiple_sources(context, writer, reader):
+    case_dir = context.fresh_dir(
+        "cross-multi-%s-to-%s" % (writer.name, reader.name))
+    source_a, source_b = make_multi_sources(case_dir)
+    destination = case_dir / "destination"
+    multi_source_backup(writer, destination, source_a, source_b)
+    check_multi_source_index(destination, source_a, source_b,
+                             "cross multi %s" % writer.name)
+    reader.verify_expect_clean(destination)
+    check_multi_source_restore(reader, destination, case_dir / "restored",
+                               "cross multi %s -> %s"
+                               % (writer.name, reader.name))
+
+
+def case_backup_comment(context, impl):
+    case_dir = context.fresh_dir("comment-" + impl.name)
+    source = make_basic_source(case_dir / "source")
+    destination = case_dir / "destination"
+    impl.backup(destination, source, extra=["--comment", "Before refactor"])
+    lines = (destination / "backups" / "default.current").read_text(
+        encoding="utf-8").splitlines()
+    check(len(lines) > 1 and lines[1] == "# Before refactor",
+          "comment (%s): second index line is %r"
+          % (impl.name, lines[1] if len(lines) > 1 else None))
+    impl.verify_expect_clean(destination)
+    restored = case_dir / "restored"
+    impl.restore(destination, restored)
+    check_trees_match(source, restored, "comment restore (%s)" % impl.name)
+
+
+def case_cross_backup_comment(context, writer, reader):
+    case_dir = context.fresh_dir(
+        "cross-comment-%s-to-%s" % (writer.name, reader.name))
+    source = make_basic_source(case_dir / "source")
+    destination = case_dir / "destination"
+    writer.backup(destination, source, extra=["--comment", "Before refactor"])
+    lines = (destination / "backups" / "default.current").read_text(
+        encoding="utf-8").splitlines()
+    check(len(lines) > 1 and lines[1].startswith("# "),
+          "cross comment %s: second index line is %r"
+          % (writer.name, lines[1] if len(lines) > 1 else None))
+    if writer.name == "blood":
+        check(lines[1] == "# Before refactor",
+              "cross comment blood: line is %r" % lines[1])
+    reader.verify_expect_clean(destination)
+    restored = case_dir / "restored"
+    reader.restore(destination, restored)
+    check_trees_match(source, restored,
+                      "cross comment restore %s -> %s"
+                      % (writer.name, reader.name))
+
+
 def case_glob_anchoring(context, impl):
     """Gitignore-style anchoring, ruled 2026-12-31, both
     implementations identical: a pattern with no slash (trailing
@@ -2129,6 +2254,10 @@ CASES = [
     ("dedup + second backup stores nothing", "single",
      case_dedup_and_second_backup_stores_nothing),
     ("excludes + include override", "single", case_excludes_and_include_override),
+    ("multiple sources", "single", case_multiple_sources),
+    ("backup comment", "single", case_backup_comment),
+    ("cross multiple sources", "cross", case_cross_multiple_sources),
+    ("cross backup comment", "cross", case_cross_backup_comment),
     ("glob anchoring gitignore-style", "single",
      case_glob_anchoring),
     ("verbose indicators", "single", case_verbose_indicators),
@@ -2198,6 +2327,11 @@ CASES = [
 # expected behaviour. A failure there is reported as XFAIL (expected),
 # and a pass as XPASS so the divergence notice can be removed.
 KNOWN_DIVERGENCES = {
+    # Node ddb writes "# undefined" for --comment: create()
+    # passes the comment string to writeCommentEntry({comment}),
+    # which destructures it to undefined. Blood writes the real
+    # comment in the same position.
+    ("backup comment", "node"): "Node writes # undefined for --comment",
     # Empty since 2026-12-31: Node ddb adopted Blood's semantics
     # for self-healing, cat order/corruption, directory restore,
     # list/verify --when scope, clean/rm preview defaults and

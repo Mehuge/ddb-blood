@@ -2,6 +2,9 @@ namespace ddb_blood
 
 pub struct Index {
     pub source_root: str
+    // The "# text" comment line after the header, when present.
+    pub comment: str = ""
+
     pub entries: Vec<Entry>
     // From the V2 STATUS line; .None for a running index or one
     // whose stats do not parse. List falls back to counting the
@@ -43,6 +46,8 @@ pub fn read_index_instance(destination: str, instance: InstanceRef) -> Index nee
 // server: a malformed line fails the whole read there too.
 pub fn parse_index_text(index_text: str) -> Index needs { std.sys.Stdio } fails { std.Malformed } {
     let source_root = ""
+    let comment = ""
+    let current_source_root = ""
     let entries: Vec<Entry> = []
     let stats: Option<IndexStats> = .None
     for line in index_text.lines() {
@@ -56,17 +61,34 @@ pub fn parse_index_text(index_text: str) -> Index needs { std.sys.Stdio } fails 
         if line.starts_with("V2 ") {
             continue
         }
+        if line.starts_with("#") {
+            // Backup comment, "# text" after the header in Node
+            // and Blood indexes alike. Kept so rm rewrites
+            // preserve it; list does not display it, as in Node.
+            if line.len() > 2 {
+                comment = line[2..line.len()].clone()
+            }
+            continue
+        }
         if line.starts_with("SOURCE ") {
-            source_root = parse_source_root(line[7..line.len()].clone())
+            // One SOURCE section per source in a multi-source
+            // backup; entries carry the root they sit under, and
+            // Index.source_root keeps the first for callers that
+            // only need a representative root.
+            current_source_root = parse_source_root(line[7..line.len()].clone())
+            if source_root.is_empty() {
+                source_root = current_source_root.clone()
+            }
             continue
         }
         let .Some(entry) = parse_entry(line) else {
             std.sys.Stdio.eprintln("error: malformed index line: $line")
             fail std.Malformed { at: 0 }
         }
+        entry.source_root = current_source_root.clone()
         entries.push(entry)
     }
-    Index { source_root: source_root, entries: entries, stats: stats }
+    Index { source_root: source_root, comment: comment, entries: entries, stats: stats }
 }
 
 pub fn parse_index_stats(stats_json: str) -> Option<IndexStats> {
@@ -222,6 +244,15 @@ priv fn target_state_for_read_error(move error: std.sys.IoError) -> TargetFileSt
     fail error
 }
 
+// A directory entry and where it was restored to, so its
+// ownership/mode/mtime can be applied after its children even
+// when a multi-source restore puts sections under different
+// roots.
+pub struct RestoredDirectory {
+    pub entry: Entry
+    pub target_path: str
+}
+
 pub fn restore(options: Options) -> u8 needs { std.sys.Fs, std.sys.FsSys, OwnershipSys, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let set_name = set_name_or_default(options)
     let when = when_or_current(options)
@@ -243,6 +274,9 @@ pub fn restore(options: Options) -> u8 needs { std.sys.Fs, std.sys.FsSys, Owners
         std.sys.Stdio.eprintln("error: missing root (corrupt instance?) use --output to override")
         return 1
     }
+    // With --output every source section lands under that one
+    // directory, merged, as in Node; under --force each section
+    // goes back to its own SOURCE root.
     std.sys.Fs.make_dir_all(output_root)?
     let unique_suffix = "${instance_stamp(std.sys.Clock.wall())}"
     let restored_count: u64 = 0
@@ -253,18 +287,19 @@ pub fn restore(options: Options) -> u8 needs { std.sys.Fs, std.sys.FsSys, Owners
     // place, deepest first, because writing a child bumps its
     // parent directory's mtime. Node ddb never restores directory
     // times at all; this is the cheap improvement on it.
-    let directory_entries: Vec<Entry> = []
+    let directory_entries: Vec<RestoredDirectory> = []
     for entry in index.entries {
         if path_is_ignored(entry.path, entry.kind == "D", options.filter_rules) {
             continue
         }
-        let target_path = join_path(output_root, entry.path)
+        let entry_output_root = restore_output_root(options.output_dir, entry.source_root, options.force) ?? output_root
+        let target_path = join_path(entry_output_root, entry.path)
         if entry.kind == "D" {
             if options.verbose {
                 std.sys.Stdio.write_out("$target_path\n")?
             }
             std.sys.Fs.make_dir_all(target_path)?
-            directory_entries.push(entry.clone())
+            directory_entries.push(RestoredDirectory { entry: entry.clone(), target_path: target_path.clone() })
             continue
         }
         let target_state = target_file_state(store, entry, target_path)?
@@ -284,7 +319,7 @@ pub fn restore(options: Options) -> u8 needs { std.sys.Fs, std.sys.FsSys, Owners
         }
         let parent = parent_path(entry.path)
         if !parent.is_empty() {
-            std.sys.Fs.make_dir_all(join_path(output_root, parent))?
+            std.sys.Fs.make_dir_all(join_path(entry_output_root, parent))?
         }
         // Inflates via a temporary file beside the target, renamed
         // into place only if the blob hashes correctly, so a corrupt
@@ -303,8 +338,8 @@ pub fn restore(options: Options) -> u8 needs { std.sys.Fs, std.sys.FsSys, Owners
     let directories_remaining = directory_entries.len()
     while directories_remaining > 0 {
         directories_remaining -= 1
-        let directory_entry = directory_entries[directories_remaining]
-        apply_entry_ownership_mode_and_mtime(join_path(output_root, directory_entry.path), directory_entry, true)?
+        let restored_directory = directory_entries[directories_remaining]
+        apply_entry_ownership_mode_and_mtime(restored_directory.target_path, restored_directory.entry, true)?
     }
     let summary = "Restored $restored_count files to $output_root, $unchanged_count unchanged, $corrupt_count corrupt"
     if skipped_count > 0 {

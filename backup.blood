@@ -56,25 +56,66 @@ pub struct BackupFlags {
     pub check_hash: bool
 }
 
-pub fn backup(source_dir: str, destination: str, set_name: str, move filter_rules: Vec<FilterRule>, flags: BackupFlags) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+// Global rules first, then the source's own: last-match-wins
+// makes a per-source rule override a global one, as in Node.
+pub fn effective_rules(global_filter_rules: Vec<FilterRule>, source_filter_rules: Vec<FilterRule>) -> Vec<FilterRule> {
+    let rules = global_filter_rules.clone()
+    for rule in source_filter_rules {
+        rules.push(rule.clone())
+    }
+    rules
+}
+
+pub fn source_dirs_text(sources: Vec<BackupSource>) -> str {
+    let text = ""
+    for source in sources {
+        if !text.is_empty() {
+            text.push(", ")
+        }
+        text.push(source.source_dir)
+    }
+    text
+}
+
+// Previous entries are keyed by the source root they sat under,
+// so the same relative path in two sources never collides, and
+// a source that was not in the previous backup simply misses.
+pub fn previous_entry_key(source_dir: str, kind: str, path: str) -> str {
+    "${normalized_path(source_dir)}\n$kind:$path"
+}
+
+// A comment is one "# text" line after the index header, as in
+// Node ddb. A newline in it would corrupt the line-based index
+// (Node writes it raw and does exactly that), so refuse it.
+pub fn comment_is_safe(comment: str) -> bool {
+    !comment.contains("\n") && !comment.contains("\r")
+}
+
+pub fn backup(sources: Vec<BackupSource>, global_filter_rules: Vec<FilterRule>, destination: str, set_name: str, comment: str, flags: BackupFlags) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
     if !is_safe_instance_name(set_name) {
         std.sys.Stdio.eprintln("error: unsafe set name $set_name")
         return 2
     }
-    if normalized_path(source_dir) == normalized_path(destination) {
-        std.sys.Stdio.eprintln("error: destination $destination is the source directory itself")
+    if !comment_is_safe(comment) {
+        std.sys.Stdio.eprintln("error: --comment must be a single line")
         return 2
+    }
+    for source in sources {
+        if normalized_path(source.source_dir) == normalized_path(destination) {
+            std.sys.Stdio.eprintln("error: destination $destination is a source directory itself")
+            return 2
+        }
     }
     let .Some(store) = require_store(destination, true)? else { return 1 }
     let started_at = std.sys.Clock.now()
     // The previous index is always loaded: unchanged files reuse
     // its hashes instead of being re-read, as in Node.
-    let (has_previous_backup, previous_backup_time, previous_entries) = load_previous_backup(destination, set_name, source_dir)?
+    let (has_previous_backup, previous_backup_time, previous_entries) = load_previous_backup(destination, set_name)?
     let run = BackupRun {
-        source_dir: source_dir.clone(),
+        source_dir: "",
         store: store,
         set_name: set_name.clone(),
-        filter_rules: filter_rules,
+        filter_rules: [],
         deep_scan: flags.deep_scan,
         verbose: flags.verbose,
         terse: flags.terse,
@@ -90,19 +131,33 @@ pub fn backup(source_dir: str, destination: str, set_name: str, move filter_rule
         last_index_flush_at: 0,
     }
     if !flags.terse {
-        std.sys.Stdio.eprintln("Backing up $source_dir to $destination (set $set_name)...")
+        let source_list = source_dirs_text(sources)
+        std.sys.Stdio.eprintln("Backing up $source_list to $destination (set $set_name)...")
     }
-    if path_is_same_or_inside(destination, source_dir) {
-        std.sys.Stdio.eprintln("note: destination is inside the source; it will be skipped, not backed up into itself")
+    for source in sources {
+        if path_is_same_or_inside(destination, source.source_dir) {
+            std.sys.Stdio.eprintln("note: destination is inside source ${source.source_dir}; it will be skipped, not backed up into itself")
+        }
     }
-    let index_text = "V2 type mode ctime mtime - size hash variant path\nSOURCE ${format_source_root(source_dir)}\n"
+    let index_text = "V2 type mode ctime mtime - size hash variant path\n"
+    if !comment.is_empty() {
+        index_text.push("# $comment\n")
+    }
     // The running index exists from the start and is refreshed as the
     // walk goes, so an interrupted backup leaves evidence of how far
     // it got instead of an empty backups/ folder. It has no STATUS
     // line until the backup actually completes.
     std.sys.write_text(index_path(destination, set_name, "running"), index_text)?
     let stats = new_stats()
-    walk(source_dir, "", mut run, mut stats, mut index_text)?
+    // One index, one SOURCE section per source, paths relative to
+    // that section's root, stats combined across sources: Node
+    // ddb's multi-source layout exactly.
+    for source in sources {
+        run.source_dir = source.source_dir.clone()
+        run.filter_rules = effective_rules(global_filter_rules, source.filter_rules)
+        index_text.push("SOURCE ${format_source_root(source.source_dir)}\n")
+        walk(source.source_dir, "", mut run, mut stats, mut index_text)?
+    }
     let nanoseconds_per_millisecond: u64 = 1000000
     let elapsed_ms = (std.sys.Clock.now() - started_at) / nanoseconds_per_millisecond
     index_text.push("V2 STATUS OK ${stats_json(stats, elapsed_ms)}\n")
@@ -161,7 +216,7 @@ pub fn walk(directory: str, relative_path: str, mut run: BackupRun, mut stats: S
         path: relative_path.clone(),
     })
     if run.verbose {
-        let modified_indicator = directory_modified_indicator(run.has_previous_backup, run.previous_entries.lookup("D:$relative_path"), directory_mtime, run.previous_backup_time)
+        let modified_indicator = directory_modified_indicator(run.has_previous_backup, run.previous_entries.lookup(previous_entry_key(run.source_dir, "D", relative_path)), directory_mtime, run.previous_backup_time)
         std.sys.Stdio.write_out("$modified_indicator- ${join_path(run.source_dir, relative_path)}\n")?
     }
     let directory_entries = std.sys.Fs.list(directory)?
@@ -203,7 +258,7 @@ pub fn backup_file(file_path: str, relative_path: str, mut run: BackupRun, mut s
     let file_size = file_stat.len
     let file_ctime = iso_millis(file_stat.changed)
     let file_mtime = iso_millis(file_stat.modified)
-    let previous_entry = run.previous_entries.lookup("F:$relative_path")
+    let previous_entry = run.previous_entries.lookup(previous_entry_key(run.source_dir, "F", relative_path))
     let content_hash = ""
     let newly_stored = false
     if get_reusable_hash(previous_entry, file_size, file_ctime, file_mtime, run.previous_backup_time, run.check_hash) is .Some(reused_hash) {
@@ -299,12 +354,12 @@ pub fn scan_excluded_directory(directory: str, relative_path: str, mut run: Back
 
 // The previous backup is the newest timestamped index for this set,
 // as in Node's getLastBackup (current/running are not candidates).
-// Its entries are only comparable when it backed up the same source
-// directory; a different source means every file counts as added
-// and is hashed afresh, exactly as Node's full-path keys would
-// miss. A malformed or hand-edited line is ignored rather than
+// Its entries are keyed by the SOURCE root they sat under, so
+// only the same source directory reuses them; a different source
+// means every file counts as added and is hashed afresh, exactly
+// as Node's full-path keys would miss. A malformed or hand-edited line is ignored rather than
 // failing the backup; that file is simply hashed again.
-pub fn load_previous_backup(destination: str, set_name: str, source_dir: str) -> (bool, str, Map<str, Entry>) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn load_previous_backup(destination: str, set_name: str) -> (bool, str, Map<str, Entry>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let backups_dir = "$destination/backups"
     let index_file_prefix = "$set_name."
     let newest_stamp = ""
@@ -324,7 +379,7 @@ pub fn load_previous_backup(destination: str, set_name: str, source_dir: str) ->
         return (false, "", Map.new())
     }
     let previous_backup_time = instance_stamp_to_iso(newest_stamp)
-    let previous_source_matches = false
+    let previous_source_root = ""
     let previous_entries: Map<str, Entry> = Map.new()
     // A previous index that is not even UTF-8 is ignored for
     // indicator purposes; it must not stop a new backup.
@@ -335,15 +390,11 @@ pub fn load_previous_backup(destination: str, set_name: str, source_dir: str) ->
     let .Ok(previous_index_text) = decoded_previous_index else { return (true, previous_backup_time, previous_entries) }
     for index_line in previous_index_text.lines() {
         if index_line.starts_with("SOURCE ") {
-            let previous_source = parse_source_root(index_line[7..index_line.len()].clone())
-            previous_source_matches = normalized_path(previous_source) == normalized_path(source_dir)
-            continue
-        }
-        if !previous_source_matches {
+            previous_source_root = parse_source_root(index_line[7..index_line.len()].clone())
             continue
         }
         let .Some(previous_entry) = parse_entry(index_line) else { continue }
-        previous_entries.insert("${previous_entry.kind}:${previous_entry.path}", move previous_entry)
+        previous_entries.insert(previous_entry_key(previous_source_root, previous_entry.kind, previous_entry.path), move previous_entry)
     }
     (true, previous_backup_time, previous_entries)
 }

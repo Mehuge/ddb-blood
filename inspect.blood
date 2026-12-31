@@ -422,12 +422,14 @@ pub fn verify_selected_instances(store: Store, selected: Vec<InstanceRef>, verbo
 // many files were bad.
 priv fn verify_instance(store: Store, instance: InstanceRef, verbose: bool, mut report: str) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let index = read_index_instance(store.destination, instance)?
-    if verbose {
-        report.push("SOURCE ${index.source_root}\n")
-    }
     let ok_count: u64 = 0
     let bad_count: u64 = 0
+    let reported_source_root = ""
     for entry in index.entries {
+        if verbose && entry.source_root != reported_source_root {
+            report.push("SOURCE ${entry.source_root}\n")
+            reported_source_root = entry.source_root.clone()
+        }
         if entry.kind != "F" {
             continue
         }

@@ -522,7 +522,8 @@ priv fn route_v2_request(mut state: ServerState, mut connection: HttpConnection,
 priv fn server_command_options(destination: str, yes: bool) -> Options {
     Options {
         command: "",
-        source_dir: "",
+        sources: [],
+        global_filter_rules: [],
         destination: destination.clone(),
         output_dir: "",
         set_name: .None,
@@ -536,6 +537,7 @@ priv fn server_command_options(destination: str, yes: bool) -> Options {
         force: false,
         yes: yes,
         dry_run: !yes,
+        comment: "",
         access_key: "",
         require_v2: false,
         port: 4444,

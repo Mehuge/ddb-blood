@@ -296,11 +296,27 @@ pub fn index_stats_json(stats: IndexStats) -> str {
 // deleting history is a bigger step than removing entries.
 pub fn format_index_text(index: Index, kept_entries: Vec<Entry>) -> str {
     let index_text = "V2 type mode ctime mtime - size hash variant path\n"
-    if !index.source_root.is_empty() {
-        index_text.push("SOURCE ${format_source_root(index.source_root)}\n")
+    if !index.comment.is_empty() {
+        index_text.push("# ${index.comment}\n")
     }
+    // A SOURCE line wherever the kept entries move to a different
+    // source section, so a multi-source index keeps its sections
+    // (and a single-source one stays byte-identical). Entries
+    // with no recorded root fall back to the index's root.
+    let written_source_root = ""
     for entry in kept_entries {
+        let entry_source_root = entry.source_root.clone()
+        if entry_source_root.is_empty() {
+            entry_source_root = index.source_root.clone()
+        }
+        if entry_source_root != written_source_root && !entry_source_root.is_empty() {
+            index_text.push("SOURCE ${format_source_root(entry_source_root)}\n")
+            written_source_root = entry_source_root.clone()
+        }
         append_entry(mut index_text, entry)
+    }
+    if kept_entries.is_empty() && !index.source_root.is_empty() {
+        index_text.push("SOURCE ${format_source_root(index.source_root)}\n")
     }
     index_text.push("V2 STATUS OK ${index_stats_json(recalculate_index_stats(kept_entries, index.stats))}\n")
     index_text
