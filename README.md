@@ -625,6 +625,16 @@ against a real Node server (v1) and against a Blood server
 (v2, every command, auth refusal, aborted upload, Node client
 failing cleanly). Unit tests 48/48.
 
+### Later
+
+Swap the TLS backend from `tls.Unaudited` (Blood's own
+pure-Blood, unaudited TLS) to `tls.awslc` (AWS-LC, Amazon's
+audited crypto library) once Blood itself is past alpha.
+While the whole program is built on pre-alpha code, unaudited
+TLS fits in; the service layer already abstracts the backend,
+so the swap should be small when the time comes. FFI archive
+per platform and binary size to check then.
+
 ### Never
 
 hash-v3/v4 stores, and hash-clash handling for the index `variant`
