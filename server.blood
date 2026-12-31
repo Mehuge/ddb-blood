@@ -72,7 +72,7 @@ pub const largest_index_body: u64 = 268435456
 // operator asked for TLS would be the worst failure mode here.
 // The outer Option is "refuse to start"; the inner is the
 // identity, absent for a plain server.
-priv fn load_tls_server(options: Options) -> Option<Option<tls.TlsServer>> needs { std.sys.Fs, std.sys.Stdio } {
+priv fn load_tls_server(options: Options) -> Option<Option<tls.Server>> needs { std.sys.Fs, std.sys.Stdio, tls.Tls } {
     if options.tls_cert_path.is_empty() && options.tls_key_path.is_empty() {
         return .Some(.None)
     }
@@ -101,18 +101,15 @@ priv fn load_tls_server(options: Options) -> Option<Option<tls.TlsServer>> needs
             return .None
         },
     }
-    let server_result = try tls.TlsServer.from_config(tls.ServerConfig { identities: [move identity], fallback: .Some(0) })
-    let server = match server_result {
-        .Ok(server) => server,
-        .Err(error) => {
-            std.sys.Stdio.eprintln("error: TLS server configuration refused: ${std.text.show(error)}")
-            return .None
-        },
+    let opened_server: Option<tls.Server> = try tls.Tls.open_server(tls.ServerConfig { identities: [move identity], fallback: .Some(0) })
+    let .Some(server) = opened_server else {
+        std.sys.Stdio.eprintln("error: TLS server configuration refused")
+        return .None
     }
     .Some(.Some(server))
 }
 
-pub fn serve(options: Options) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+pub fn serve(options: Options) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc, std.sys.Clock, std.sys.Stdio, tls.Tls } fails { std.sys.IoError, std.Malformed } {
     let .Some(store) = require_store(options.destination, true)? else { return 1 }
     let .Some(auth) = load_auth_file(store.destination)? else { return 1 }
     let .Some(tls_server) = load_tls_server(options) else { return 2 }
@@ -120,7 +117,7 @@ pub fn serve(options: Options) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Ra
     let .Ok(ip) = bind_ip else {
         std.sys.Stdio.eprintln("error: --bind ${options.bind_address} is not an IP address")
         match move tls_server {
-            .Some(server) => server.close(),
+            .Some(server) => tls.Tls.close_server(move server),
             .None => {},
         }
         return 2
@@ -128,7 +125,7 @@ pub fn serve(options: Options) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Ra
     let listener = try { std.sys.Net.listen(std.sys.SocketAddr.from_ip(ip, options.port.to_u16()), std.sys.ListenOptions {})? } catch {
         err => {
             match move tls_server {
-                .Some(server) => server.close(),
+                .Some(server) => tls.Tls.close_server(move server),
                 .None => {},
             }
             fail err
@@ -175,7 +172,7 @@ pub fn serve(options: Options) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Ra
         http_close(move connection)
     }
     match move tls_server {
-        .Some(server) => server.close(),
+        .Some(server) => tls.Tls.close_server(move server),
         .None => {},
     }
     0
@@ -279,7 +276,7 @@ pub fn account_allows_peer(account: AuthAccount, peer: str) -> bool {
     false
 }
 
-priv fn server_reply(mut connection: HttpConnection, status: u64, body: str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, tls.Error } {
+priv fn server_reply(mut connection: HttpConnection, status: u64, body: str) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { std.sys.IoError, tls.Error } {
     let reason = "OK"
     if status == 400 {
         reason = "Bad Request"
@@ -303,7 +300,7 @@ priv fn server_reply(mut connection: HttpConnection, status: u64, body: str) nee
     http_send_text(mut connection, body)?
 }
 
-priv fn handle_server_request(mut state: ServerState, mut connection: HttpConnection, peer: str) needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.os.Errno, tls.Error } {
+priv fn handle_server_request(mut state: ServerState, mut connection: HttpConnection, peer: str) needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc, std.sys.Clock, std.sys.Stdio, tls.Tls } fails { std.sys.IoError, std.Malformed, std.os.Errno, tls.Error } {
     let .Some(request) = http_read_message(mut connection, false)? else {
         return
     }
@@ -401,7 +398,7 @@ pub fn percent_decoded(text: str) -> str {
     decoded
 }
 
-priv fn route_v2_request(mut state: ServerState, mut connection: HttpConnection, request: HttpMessage, userid: str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, tls.Error } {
+priv fn route_v2_request(mut state: ServerState, mut connection: HttpConnection, request: HttpMessage, userid: str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, tls.Tls } fails { std.sys.IoError, std.Malformed, tls.Error } {
     let segments = path_segments(request.path)
     if segments.len() < 2 || segments[0] != "v2" {
         server_reply(mut connection, 404, "not a v2 endpoint\n")?
@@ -549,7 +546,7 @@ priv fn server_command_options(destination: str, yes: bool) -> Options {
     }
 }
 
-priv fn stream_file_to_connection(path: str, size: u64, mut connection: HttpConnection) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, tls.Error } {
+priv fn stream_file_to_connection(path: str, size: u64, mut connection: HttpConnection) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, tls.Tls } fails { std.sys.IoError, tls.Error } {
     let file = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move file)
     let offset: u64 = 0
@@ -569,7 +566,7 @@ priv fn stream_file_to_connection(path: str, size: u64, mut connection: HttpConn
 // server flaw this protocol exists to fix. Blobs stored before a
 // later frame fails stay as orphans for clean; no index refers
 // to them yet, because the index uploads after the batch.
-priv fn server_put_batch(mut state: ServerState, mut connection: HttpConnection, request: HttpMessage) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, tls.Error } {
+priv fn server_put_batch(mut state: ServerState, mut connection: HttpConnection, request: HttpMessage) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, tls.Tls } fails { std.sys.IoError, std.Malformed, tls.Error } {
     let stream = http_body_stream(request)
     let stored_count: u64 = 0
     let unique_suffix = "${instance_stamp(std.sys.Clock.wall())}-${std.sys.Clock.now()}"
@@ -625,7 +622,7 @@ priv fn server_put_batch(mut state: ServerState, mut connection: HttpConnection,
 // index must parse strictly and every referenced blob must
 // already be present and good, so a client cannot publish an
 // index pointing at blobs it never uploaded.
-priv fn server_receive_index(mut state: ServerState, mut connection: HttpConnection, request: HttpMessage, userid: str, set_name: str, stamp: str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, tls.Error } {
+priv fn server_receive_index(mut state: ServerState, mut connection: HttpConnection, request: HttpMessage, userid: str, set_name: str, stamp: str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, tls.Tls } fails { std.sys.IoError, std.Malformed, tls.Error } {
     if !is_safe_instance_name(set_name) || !is_instance_stamp(stamp) {
         server_reply(mut connection, 400, "unsafe set name or stamp\n")?
         return
@@ -670,7 +667,7 @@ priv fn server_receive_index(mut state: ServerState, mut connection: HttpConnect
 // rm body: first line "yes" or "dry-run", optional set/when lines
 // "set <name>" / "when <when>", then one pattern per line. Scoped
 // to the authenticated user's instances.
-priv fn server_rm(mut state: ServerState, mut connection: HttpConnection, request: HttpMessage, userid: str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, tls.Error } {
+priv fn server_rm(mut state: ServerState, mut connection: HttpConnection, request: HttpMessage, userid: str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, tls.Tls } fails { std.sys.IoError, std.Malformed, tls.Error } {
     let .Some(body) = http_read_body_text(mut connection, request, false, largest_control_body)? else {
         server_reply(mut connection, 400, "bad rm body\n")?
         return
@@ -710,7 +707,7 @@ priv fn server_rm(mut state: ServerState, mut connection: HttpConnection, reques
 // lines. No set means whole-store fsck. A named set is verified
 // under the authenticated user's instances; --when alone matches
 // every set of that user at that when, as locally.
-priv fn server_verify(mut state: ServerState, mut connection: HttpConnection, request: HttpMessage, userid: str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, tls.Error } {
+priv fn server_verify(mut state: ServerState, mut connection: HttpConnection, request: HttpMessage, userid: str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, tls.Tls } fails { std.sys.IoError, std.Malformed, tls.Error } {
     let .Some(body) = http_read_body_text(mut connection, request, false, largest_control_body)? else {
         server_reply(mut connection, 400, "bad verify body\n")?
         return

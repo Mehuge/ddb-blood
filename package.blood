@@ -13,9 +13,7 @@ Package {
     // tls the handshake/certificate checks under it. Caps are the
     // minimum each declares: reading PEM files and sockets.
     deps: [
-        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
-    ]
-    grants: [
-        Grant { via: ["tls.io", "tls"], caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] },
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
 }

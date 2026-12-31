@@ -20,7 +20,7 @@ server/remote over HTTP (phase 6, below).
 
 ## Try it (macOS)
 
-Needs Blood installed (`~/.blood/bin` on PATH) and Clang 16+
+Needs Blood 0.0.28 installed (`~/.blood/bin` on PATH) and Clang 16+
 (Xcode Command Line Tools).
 
 ```sh

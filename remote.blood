@@ -113,7 +113,7 @@ pub struct RemoteSession {
 
 // Open one connection to the session's server, TLS-wrapped when
 // the destination is https. .None after printing why.
-pub fn connect_to_server(session: RemoteSession) -> Option<HttpConnection> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.os.Errno } {
+pub fn connect_to_server(session: RemoteSession) -> Option<HttpConnection> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio, tls.Tls } fails { std.os.Errno } {
     if session.destination.secure {
         let .Some(roots) = session.tls_roots else {
             std.sys.Stdio.eprintln("error: https destination without TLS configuration")
@@ -165,7 +165,7 @@ pub struct RemoteReply {
 
 // One small request, whole reply as text (capped). Blob transfers
 // use the streaming helpers below, never this.
-pub fn remote_request(session: RemoteSession, method: str, path: str, body: Option<str>) -> Option<RemoteReply> needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
+pub fn remote_request(session: RemoteSession, method: str, path: str, body: Option<str>) -> Option<RemoteReply> needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, tls.Tls } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
     let .Some(connection) = connect_to_server(session)? else { return .None }
     defer http_close(move connection)
     let request_text = "$method $path HTTP/1.1\r\nHost: ${session.destination.host}\r\nConnection: close\r\n"
@@ -229,7 +229,7 @@ priv fn load_tls_roots(options: Options, destination: RemoteDestination) -> Opti
 }
 
 // Decide v1 or v2 and log in. .None after printing why.
-pub fn connect_remote(options: Options) -> Option<RemoteSession> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.os.Errno, tls.Error } {
+pub fn connect_remote(options: Options) -> Option<RemoteSession> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, tls.Tls } fails { std.sys.IoError, std.Malformed, std.os.Errno, tls.Error } {
     let .Some(destination) = parse_remote_destination(options.destination) else {
         std.sys.Stdio.eprintln("error: cannot parse remote destination ${options.destination} (want http://host:port/ or https://host:port/)")
         return .None
@@ -311,7 +311,7 @@ pub fn connect_remote(options: Options) -> Option<RemoteSession> needs { std.sys
     connect_remote_v1(options, move destination, move session.tls_roots)?
 }
 
-priv fn connect_remote_v1(options: Options, move destination: RemoteDestination, move tls_roots: Option<std.sync.Shared<tls.TrustStore>>) -> Option<RemoteSession> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.os.Errno, tls.Error } {
+priv fn connect_remote_v1(options: Options, move destination: RemoteDestination, move tls_roots: Option<std.sync.Shared<tls.TrustStore>>) -> Option<RemoteSession> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio, tls.Tls } fails { std.sys.IoError, std.Malformed, std.os.Errno, tls.Error } {
     if options.require_v2 {
         std.sys.Stdio.eprintln("error: ${destination.display} does not speak v2 (--require-v2 given, not falling back to the Node v1 protocol)")
         match move tls_roots {
@@ -347,7 +347,7 @@ priv fn connect_remote_v1(options: Options, move destination: RemoteDestination,
     .Some(session)
 }
 
-pub fn remote_logout(session: RemoteSession) needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
+pub fn remote_logout(session: RemoteSession) needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, tls.Tls } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
     if session.token.is_empty() {
         return
     }
@@ -360,7 +360,7 @@ pub fn remote_logout(session: RemoteSession) needs { std.sys.Net, std.sys.Dns, s
 
 // Dispatch one remote command. Stage 1 speaks v1; v2 commands
 // arrive with the v2 server.
-pub fn remote_command(options: Options) -> u8 needs { std.sys.Fs, std.sys.FsSys, OwnershipSys, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots } fails { std.sys.IoError, std.Malformed, std.os.Errno, tls.Error } {
+pub fn remote_command(options: Options) -> u8 needs { std.sys.Fs, std.sys.FsSys, OwnershipSys, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { std.sys.IoError, std.Malformed, std.os.Errno, tls.Error } {
     let .Some(session) = connect_remote(options)? else { return 1 }
     let exit_code = try {
         let code: u8 = 1
@@ -382,7 +382,7 @@ pub fn remote_command(options: Options) -> u8 needs { std.sys.Fs, std.sys.FsSys,
     exit_code
 }
 
-priv fn remote_command_v1(options: Options, session: RemoteSession) -> u8 needs { std.sys.Fs, std.sys.FsSys, OwnershipSys, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.os.Errno, tls.Error } {
+priv fn remote_command_v1(options: Options, session: RemoteSession) -> u8 needs { std.sys.Fs, std.sys.FsSys, OwnershipSys, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Stdio, std.sys.Random, tls.Tls } fails { std.sys.IoError, std.Malformed, std.os.Errno, tls.Error } {
     if options.command == "backup" {
         return remote_backup_v1(options, session)?
     }
@@ -430,7 +430,7 @@ pub struct RemoteBackupRun {
 // The previous instance's entries, for hash reuse and indicators,
 // from Node's /restore/get (which returns SOURCE plus entry
 // lines). No previous backup is a 503 there, not an error here.
-priv fn remote_previous_entries(session: RemoteSession, set_name: str, source_dir: str) -> (bool, str, Map<str, Entry>) needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
+priv fn remote_previous_entries(session: RemoteSession, set_name: str, source_dir: str) -> (bool, str, Map<str, Entry>) needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, tls.Tls } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
     let entries: Map<str, Entry> = Map.new()
     let reply = remote_request(session, "POST", "/restore/get/${url_segment(set_name)}/current", .Some("{\"filters\":[]}"))?
     let .Some(index_reply) = reply else { return (false, "", entries) }
@@ -453,7 +453,7 @@ priv fn remote_previous_entries(session: RemoteSession, set_name: str, source_di
     (true, "9999-12-31T23:59:59.999Z", entries)
 }
 
-priv fn remote_backup_v1(options: Options, session: RemoteSession) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.os.Errno, tls.Error } {
+priv fn remote_backup_v1(options: Options, session: RemoteSession) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Stdio, std.sys.Random, tls.Tls } fails { std.sys.IoError, std.Malformed, std.os.Errno, tls.Error } {
     let set_name = set_name_or_default(options)
     if !is_safe_instance_name(set_name) {
         std.sys.Stdio.eprintln("error: unsafe set name $set_name")
@@ -516,7 +516,7 @@ pub fn reply_ok(reply: Option<RemoteReply>) -> bool {
     actual.status == 200
 }
 
-priv fn remote_walk_v1(directory: str, relative_path: str, mut run: RemoteBackupRun, mut stats: Stats) needs { std.sys.Fs, std.sys.FsSys, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.os.Errno, tls.Error } {
+priv fn remote_walk_v1(directory: str, relative_path: str, mut run: RemoteBackupRun, mut stats: Stats) needs { std.sys.Fs, std.sys.FsSys, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, tls.Tls } fails { std.sys.IoError, std.Malformed, std.os.Errno, tls.Error } {
     let directory_stat = std.sys.Fs.stat(directory)?
     stats.folders += 1
     let directory_mtime = iso_millis(directory_stat.modified)
@@ -561,7 +561,7 @@ priv fn remote_walk_v1(directory: str, relative_path: str, mut run: RemoteBackup
     }
 }
 
-priv fn remote_scan_excluded_v1(directory: str, relative_path: str, mut run: RemoteBackupRun, mut stats: Stats) needs { std.sys.Fs, std.sys.FsSys, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.os.Errno, tls.Error } {
+priv fn remote_scan_excluded_v1(directory: str, relative_path: str, mut run: RemoteBackupRun, mut stats: Stats) needs { std.sys.Fs, std.sys.FsSys, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, tls.Tls } fails { std.sys.IoError, std.Malformed, std.os.Errno, tls.Error } {
     let directory_entries = std.sys.Fs.list(directory)?
     directory_entries.sort_by { left, right => std.text.cmp(left.name, right.name) }
     for directory_entry in directory_entries {
@@ -579,7 +579,7 @@ priv fn remote_scan_excluded_v1(directory: str, relative_path: str, mut run: Rem
     }
 }
 
-priv fn remote_backup_file_v1(file_path: str, relative_path: str, mut run: RemoteBackupRun, mut stats: Stats) needs { std.sys.Fs, std.sys.FsSys, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.os.Errno, tls.Error } {
+priv fn remote_backup_file_v1(file_path: str, relative_path: str, mut run: RemoteBackupRun, mut stats: Stats) needs { std.sys.Fs, std.sys.FsSys, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, tls.Tls } fails { std.sys.IoError, std.Malformed, std.os.Errno, tls.Error } {
     let file_stat = std.sys.Fs.stat(file_path)?
     let file_size = file_stat.len
     let file_ctime = iso_millis(file_stat.changed)
@@ -632,7 +632,7 @@ priv fn remote_backup_file_v1(file_path: str, relative_path: str, mut run: Remot
 
 // One index entry as JSON, the shape Node's writeEntry expects:
 // mode as an octal string, uid/gid numbers or empty strings.
-priv fn remote_send_entry_v1(run: RemoteBackupRun, entry: Entry) needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
+priv fn remote_send_entry_v1(run: RemoteBackupRun, entry: Entry) needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, tls.Tls } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
     let uid_json = "\"\""
     if !entry.uid.is_empty() {
         uid_json = entry.uid.clone()
@@ -649,7 +649,7 @@ priv fn remote_send_entry_v1(run: RemoteBackupRun, entry: Entry) needs { std.sys
     }
 }
 
-priv fn remote_has_blob_v1(session: RemoteSession, hash: str, size: u64) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
+priv fn remote_has_blob_v1(session: RemoteSession, hash: str, size: u64) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, tls.Tls } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
     let reply = remote_request(session, "GET", "/fs/has/$hash.0.$size", .None)?
     let .Some(has_reply) = reply else { return false }
     has_reply.status == 200
@@ -661,7 +661,7 @@ priv fn remote_has_blob_v1(session: RemoteSession, hash: str, size: u64) -> bool
 // source that changes mid-upload can poison that hash on a v1
 // server; we detect it and fail the backup, and a rerun with
 // --check-hash rewrites the blob. (v2 checks server-side.)
-priv fn remote_put_blob_v1(session: RemoteSession, file_path: str, hash: str, size: u64) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
+priv fn remote_put_blob_v1(session: RemoteSession, file_path: str, hash: str, size: u64) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, tls.Tls } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
     let .Some(connection) = connect_to_server(session)? else {
         std.sys.Stdio.eprintln("error: cannot reach ${session.destination.display}")
         fail std.Malformed { at: 0 }
@@ -694,7 +694,7 @@ priv fn remote_put_blob_v1(session: RemoteSession, file_path: str, hash: str, si
 // Deflate a file onto a connection in gzip-member chunks,
 // returning the hash of what was read. Shared by v1 put and v2
 // batch put framing.
-pub fn deflate_file_to_connection(file_path: str, size: u64, mut connection: HttpConnection) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, tls.Error } {
+pub fn deflate_file_to_connection(file_path: str, size: u64, mut connection: HttpConnection) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Clock, tls.Tls } fails { std.sys.IoError, tls.Error } {
     let source_file = std.sys.Fs.open(file_path, .Read)?
     defer std.sys.Fs.close_quiet(move source_file)
     let hasher = std.crypto.Sha256.new()
@@ -714,7 +714,7 @@ pub fn deflate_file_to_connection(file_path: str, size: u64, mut connection: Htt
 
 // ---- v1 restore / list / verify / clean ----
 
-priv fn remote_fetch_index_v1(session: RemoteSession, set_name: str, when: str, filter_rules: Vec<FilterRule>) -> Option<Index> needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
+priv fn remote_fetch_index_v1(session: RemoteSession, set_name: str, when: str, filter_rules: Vec<FilterRule>) -> Option<Index> needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, tls.Tls } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
     let filters_json = "{\"filters\":["
     let first = true
     for rule in filter_rules {
@@ -741,7 +741,7 @@ priv fn remote_fetch_index_v1(session: RemoteSession, set_name: str, when: str, 
 // Download one blob to a local temp file, streaming. The caller
 // inflates and hash-checks it exactly as a local blob, so a
 // corrupt or truncated download is caught before it lands.
-pub fn remote_download_blob(session: RemoteSession, path: str, temp_path: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
+pub fn remote_download_blob(session: RemoteSession, path: str, temp_path: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, tls.Tls } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
     let .Some(connection) = connect_to_server(session)? else { return false }
     defer http_close(move connection)
     let request_text = "GET $path HTTP/1.1\r\nHost: ${session.destination.host}\r\nConnection: close\r\n"
@@ -761,7 +761,7 @@ pub fn remote_download_blob(session: RemoteSession, path: str, temp_path: str) -
     download_body_to_file(mut connection, mut reader, temp_file)?
 }
 
-priv fn download_body_to_file(mut connection: HttpConnection, mut reader: HttpBodyReader, temp_file: std.os.Fd) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+priv fn download_body_to_file(mut connection: HttpConnection, mut reader: HttpBodyReader, temp_file: std.os.Fd) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock, tls.Tls } fails { std.sys.IoError, std.Malformed } {
     while true {
         let chunk = http_read_body_chunk(mut connection, mut reader)?
         if chunk.is_empty() {
@@ -772,7 +772,7 @@ priv fn download_body_to_file(mut connection: HttpConnection, mut reader: HttpBo
     true
 }
 
-priv fn remote_restore_v1(options: Options, session: RemoteSession) -> u8 needs { std.sys.Fs, std.sys.FsSys, OwnershipSys, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
+priv fn remote_restore_v1(options: Options, session: RemoteSession) -> u8 needs { std.sys.Fs, std.sys.FsSys, OwnershipSys, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Stdio, std.sys.Random, tls.Tls } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
     let set_name = set_name_or_default(options)
     let when = when_or_current(options)
     if options.output_dir.is_empty() && !options.force {
@@ -785,7 +785,7 @@ priv fn remote_restore_v1(options: Options, session: RemoteSession) -> u8 needs 
 
 // Shared remote restore loop for v1 and v2: blob_path_prefix is
 // "/fs/get/" (v1, hash.0.size appended) or "/v2/blob/" (hash/size).
-pub fn remote_restore_index(options: Options, session: RemoteSession, index: Index, blob_path_prefix: str) -> u8 needs { std.sys.Fs, std.sys.FsSys, OwnershipSys, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
+pub fn remote_restore_index(options: Options, session: RemoteSession, index: Index, blob_path_prefix: str) -> u8 needs { std.sys.Fs, std.sys.FsSys, OwnershipSys, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Stdio, std.sys.Random, tls.Tls } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
     let .Some(output_root) = restore_output_root(options.output_dir, index.source_root, options.force) else {
         std.sys.Stdio.eprintln("error: missing root (corrupt instance?) use --output to override")
         return 1
@@ -866,7 +866,7 @@ pub fn remote_restore_index(options: Options, session: RemoteSession, index: Ind
     0
 }
 
-priv fn remote_list_v1(options: Options, session: RemoteSession) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
+priv fn remote_list_v1(options: Options, session: RemoteSession) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, tls.Tls } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
     let path = "/list"
     if options.set_name is .Some(set_name) {
         path.push("/${url_segment(set_name)}")
@@ -893,7 +893,7 @@ priv fn remote_list_v1(options: Options, session: RemoteSession) -> u8 needs { s
     0
 }
 
-priv fn remote_verify_v1(options: Options, session: RemoteSession) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
+priv fn remote_verify_v1(options: Options, session: RemoteSession) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, tls.Tls } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
     let path = "/verify"
     if options.set_name is .Some(set_name) {
         path.push("/${url_segment(set_name)}")
@@ -919,7 +919,7 @@ priv fn remote_verify_v1(options: Options, session: RemoteSession) -> u8 needs {
     0
 }
 
-priv fn remote_clean_v1(options: Options, session: RemoteSession) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
+priv fn remote_clean_v1(options: Options, session: RemoteSession) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, tls.Tls } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
     // Current Node servers preview clean by default and delete
     // only on an explicit yes, via POST /clean. An old Node server
     // has no such endpoint and answers 400, so a preview can never
@@ -981,7 +981,7 @@ test "url segment encoding" {
 // indexes and blobs; verify/clean/rm run on the server and
 // return their report text, with local preview semantics.
 
-priv fn remote_command_v2(options: Options, session: RemoteSession) -> u8 needs { std.sys.Fs, std.sys.FsSys, OwnershipSys, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.os.Errno, tls.Error } {
+priv fn remote_command_v2(options: Options, session: RemoteSession) -> u8 needs { std.sys.Fs, std.sys.FsSys, OwnershipSys, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, tls.Tls } fails { std.sys.IoError, std.Malformed, std.os.Errno, tls.Error } {
     if options.command == "backup" {
         return remote_backup_v2(options, session)?
     }
@@ -1026,7 +1026,7 @@ pub struct RemoteBackupRunV2 {
     pub candidates: Map<str, BlobCandidate>
 }
 
-priv fn remote_fetch_index_v2(session: RemoteSession, set_name: str, when: str) -> Option<Index> needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
+priv fn remote_fetch_index_v2(session: RemoteSession, set_name: str, when: str) -> Option<Index> needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, tls.Tls } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
     let reply = remote_request(session, "GET", "/v2/index/${url_segment(set_name)}/${url_segment(when)}", .None)?
     let .Some(index_reply) = reply else { return .None }
     if index_reply.status != 200 {
@@ -1035,7 +1035,7 @@ priv fn remote_fetch_index_v2(session: RemoteSession, set_name: str, when: str) 
     .Some(parse_index_text(index_reply.body)?)
 }
 
-priv fn remote_backup_v2(options: Options, session: RemoteSession) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.os.Errno, tls.Error } {
+priv fn remote_backup_v2(options: Options, session: RemoteSession) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, tls.Tls } fails { std.sys.IoError, std.Malformed, std.os.Errno, tls.Error } {
     let set_name = set_name_or_default(options)
     if !is_safe_instance_name(set_name) {
         std.sys.Stdio.eprintln("error: unsafe set name $set_name")
@@ -1241,7 +1241,7 @@ priv fn remote_backup_file_v2(file_path: str, relative_path: str, mut run: Remot
 // for the frame, and re-hashed while deflating: a source that
 // changed since hashing fails here, before upload, and the
 // server hash-checks again before storing.
-priv fn remote_put_batch_v2(session: RemoteSession, missing: Vec<BlobCandidate>) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
+priv fn remote_put_batch_v2(session: RemoteSession, missing: Vec<BlobCandidate>) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, tls.Tls } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
     let .Some(connection) = connect_to_server(session)? else {
         std.sys.Stdio.eprintln("error: cannot reach ${session.destination.display}")
         return false
@@ -1302,7 +1302,7 @@ priv fn deflate_file_to_temp(file_path: str, size: u64, temp_path: str) -> str n
     digest_hex(hasher.finish())
 }
 
-priv fn stream_file_as_chunks(path: str, size: u64, mut connection: HttpConnection) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, tls.Error } {
+priv fn stream_file_as_chunks(path: str, size: u64, mut connection: HttpConnection) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, tls.Tls } fails { std.sys.IoError, tls.Error } {
     let file = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move file)
     let offset: u64 = 0
@@ -1313,7 +1313,7 @@ priv fn stream_file_as_chunks(path: str, size: u64, mut connection: HttpConnecti
     }
 }
 
-priv fn remote_restore_v2(options: Options, session: RemoteSession) -> u8 needs { std.sys.Fs, std.sys.FsSys, OwnershipSys, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
+priv fn remote_restore_v2(options: Options, session: RemoteSession) -> u8 needs { std.sys.Fs, std.sys.FsSys, OwnershipSys, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Stdio, std.sys.Random, tls.Tls } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
     let set_name = set_name_or_default(options)
     let when = when_or_current(options)
     if options.output_dir.is_empty() && !options.force {
@@ -1327,7 +1327,7 @@ priv fn remote_restore_v2(options: Options, session: RemoteSession) -> u8 needs 
     remote_restore_index(options, session, index, "/v2/blob/")?
 }
 
-priv fn remote_instances_v2(session: RemoteSession) -> Option<Vec<InstanceRef>> needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
+priv fn remote_instances_v2(session: RemoteSession) -> Option<Vec<InstanceRef>> needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, tls.Tls } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
     let reply = remote_request(session, "GET", "/v2/instances", .None)?
     let .Some(instances_reply) = reply else { return .None }
     if instances_reply.status != 200 {
@@ -1347,7 +1347,7 @@ priv fn remote_instances_v2(session: RemoteSession) -> Option<Vec<InstanceRef>> 
     .Some(instances)
 }
 
-priv fn remote_list_v2(options: Options, session: RemoteSession) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
+priv fn remote_list_v2(options: Options, session: RemoteSession) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, tls.Tls } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
     let .Some(instances) = remote_instances_v2(session)? else {
         std.sys.Stdio.eprintln("error: cannot list ${session.destination.display}")
         return 1
@@ -1406,7 +1406,7 @@ priv fn remote_list_v2(options: Options, session: RemoteSession) -> u8 needs { s
     0
 }
 
-priv fn remote_verify_v2(options: Options, session: RemoteSession) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
+priv fn remote_verify_v2(options: Options, session: RemoteSession) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, tls.Tls } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
     let body = ""
     if options.set_name is .Some(set_name) {
         body.push("set $set_name\n")
@@ -1429,7 +1429,7 @@ priv fn remote_verify_v2(options: Options, session: RemoteSession) -> u8 needs {
     0
 }
 
-priv fn remote_cat_v2(options: Options, session: RemoteSession) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
+priv fn remote_cat_v2(options: Options, session: RemoteSession) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, tls.Tls } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
     let set_name = set_name_or_default(options)
     let when = when_or_current(options)
     let .Some(index) = remote_fetch_index_v2(session, set_name, when)? else {
@@ -1466,7 +1466,7 @@ priv fn remote_cat_v2(options: Options, session: RemoteSession) -> u8 needs { st
     0
 }
 
-priv fn remote_clean_v2(options: Options, session: RemoteSession) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
+priv fn remote_clean_v2(options: Options, session: RemoteSession) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, tls.Tls } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
     if options.yes && options.dry_run {
         std.sys.Stdio.eprintln("error: --yes and --dry-run contradict each other")
         return 2
@@ -1487,7 +1487,7 @@ priv fn remote_clean_v2(options: Options, session: RemoteSession) -> u8 needs { 
     0
 }
 
-priv fn remote_rm_v2(options: Options, session: RemoteSession) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
+priv fn remote_rm_v2(options: Options, session: RemoteSession) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, tls.Tls } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
     if options.yes && options.dry_run {
         std.sys.Stdio.eprintln("error: --yes and --dry-run contradict each other")
         return 2
