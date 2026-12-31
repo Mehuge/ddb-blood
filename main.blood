@@ -3,9 +3,12 @@ namespace ddb_blood
 pub fn usage() -> str {
     """
 ddb (Blood rewrite, hash-v5)
-  ddb backup  DEST --source SRC [--source SRC]... [--set-name NAME] [--exclude PATTERN] [--include PATTERN]... [--subdir DIR]... [--comment TEXT] [--verify] [--compare] [--clean] [--no-backup] [--deep-scan] [--check-hash] [--verbose] [--terse]
+  ddb backup  [DEST] [--source SRC]... [--config FILE] [--set-name NAME] [--exclude PATTERN] [--include PATTERN]... [--subdir DIR]... [--comment TEXT] [--verify] [--compare] [--clean] [--no-backup] [--deep-scan] [--check-hash] [--verbose] [--terse]
                --exclude/--include/--subdir after a --source apply to that
                source only; before any --source they apply to every source
+               backup reads .ddb.json in the current directory when
+               present (destination/setname/sources/subdirs/filters);
+               --config FILE names another such file; flags override it
   ddb restore DEST [--output DIR] [--force] [--set-name NAME] [--when current|STAMP] [--userid ID] [--exclude PATTERN] [--include PATTERN]... [--verbose]
   ddb verify  DEST [--set-name NAME] [--when current|STAMP] [--userid ID] [--compare] [--compare-with DIR] [--verbose]
   ddb list    DEST [--set-name NAME] [--when current|STAMP] [--userid ID] [--since DATE] [--sources] [--exclude PATTERN] [--include PATTERN]...
@@ -123,7 +126,7 @@ pub struct Options {
     pub clean_before_backup: bool
     pub no_backup: bool
     // --older-than is parsed only so it can be refused loudly:
-    // Node accepts and silently ignores it everywhere.
+    // it was never implemented in Node either.
     pub older_than: str
 }
 
@@ -373,10 +376,7 @@ pub fn add_filter_rule(mut options: Options, move rule: FilterRule) {
 }
 
 // A --subdir belongs to the most recent --source, or to every
-// source when it came before any --source. Node ddb parses the
-// global form into opts.filter.subdirs and then never merges it
-// into the sources, silently backing up everything; here global
-// means global, as the manual's placement rule implies.
+// source when it came before any --source, as in Node ddb.
 pub fn add_subdir(mut options: Options, subdir: str) {
     if options.sources.is_empty() {
         options.global_subdirs.push(subdir.clone())
@@ -476,9 +476,9 @@ pub fn run(arguments: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, Ownersh
         return 2
     }
     if !options.older_than.is_empty() {
-        // Node parses --older-than and never uses it, anywhere.
+        // --older-than was never implemented in Node either.
         // Refusing beats silently doing nothing with it.
-        std.sys.Stdio.eprintln("error: --older-than is not supported (Node ddb accepts it and silently ignores it)")
+        std.sys.Stdio.eprintln("error: --older-than is not supported (never implemented; removed in Node ddb too)")
         return 2
     }
     if !options.userid.is_empty() && !is_safe_instance_name(options.userid) {
@@ -487,6 +487,14 @@ pub fn run(arguments: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, Ownersh
     }
     if !options.since.is_empty() && since_to_iso(options.since).is_none() {
         std.sys.Stdio.eprintln("error: --since date is invalid")
+        return 2
+    }
+    if options.command == "backup" {
+        let .Some(configured) = apply_backup_config(move options) else { return 2 }
+        options = configured
+    }
+    if options.command != "backup" && options.command != "server" && !options.config_path.is_empty() {
+        std.sys.Stdio.eprintln("error: --config applies to backup (.ddb.json) and server, not ${options.command}")
         return 2
     }
     if is_remote_destination(options.destination) {
@@ -517,9 +525,8 @@ pub fn run(arguments: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, Ownersh
             return 2
         }
         if options.clean_before_backup {
-            // Node cleans before backing up, preview-only because
-            // it calls clean() with no yes; honour --yes here so
-            // the flag can actually clean, preview otherwise.
+            // Clean before backing up, preview unless --yes,
+            // as in Node ddb.
             let clean_exit_code = clean_store(options)?
             if clean_exit_code != 0 {
                 return clean_exit_code

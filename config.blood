@@ -1,0 +1,136 @@
+namespace ddb_blood
+
+// Backup config: .ddb.json in the current directory, read
+// automatically for backup, or the file named by --config.
+// Same format as Node ddb: destination, setname, sources
+// [{src, subdirs, filters}], source (single-source fallback),
+// and global subdirs/filters applying to every source. Filter
+// strings carry their sign: "-node_modules", "+keep.log".
+// Command-line flags override: destination/set-name replace,
+// --source replaces the configured sources, global
+// --exclude/--include/--subdir add to the configured globals.
+// This is not the server --config format (server.blood): that
+// configures a server, this configures one backup job.
+@derive(std.Json)
+pub struct BackupConfigSource {
+    pub src: Option<str>
+    pub subdirs: Option<Vec<str>>
+    pub filters: Option<Vec<str>>
+}
+
+@derive(std.Json)
+pub struct BackupConfig {
+    pub destination: Option<str>
+    pub setname: Option<str>
+    pub source: Option<str>
+    pub sources: Option<Vec<BackupConfigSource>>
+    pub subdirs: Option<Vec<str>>
+    pub filters: Option<Vec<str>>
+}
+
+// A config filter string to a rule: "-pattern" excludes,
+// "+pattern" includes. Anything else is a config error, never
+// silently treated as one or the other.
+pub fn config_filter_rule(filter_text: str) -> Option<FilterRule> {
+    if filter_text.len() < 2 {
+        return .None
+    }
+    if filter_text.starts_with("-") {
+        return .Some(exclude_rule(filter_text[1..filter_text.len()].clone()))
+    }
+    if filter_text.starts_with("+") {
+        return .Some(include_rule(filter_text[1..filter_text.len()].clone()))
+    }
+    .None
+}
+
+pub fn config_filter_rules(filter_texts: Vec<str>) -> Option<Vec<FilterRule>> {
+    let rules: Vec<FilterRule> = []
+    for filter_text in filter_texts {
+        let .Some(rule) = config_filter_rule(filter_text) else { return .None }
+        rules.push(move rule)
+    }
+    .Some(rules)
+}
+
+// Fill backup options from .ddb.json / --config FILE. A missing
+// auto-discovered .ddb.json is the normal no-config path; a
+// missing explicit file or invalid config is a loud error
+// (.None, exit 2 in the caller).
+pub fn apply_backup_config(move options: Options) -> Option<Options> needs { std.sys.Fs, std.sys.Stdio } {
+    let explicit = !options.config_path.is_empty()
+    let config_path = ".ddb.json"
+    if explicit {
+        config_path = options.config_path.clone()
+    }
+    let config_read: Option<str> = try std.sys.Fs.read_text(config_path)
+    let .Some(config_text) = config_read else {
+        if explicit {
+            std.sys.Stdio.eprintln("error: cannot read --config file $config_path")
+            return .None
+        }
+        return .Some(options)
+    }
+    let decoded: Option<BackupConfig> = try std.json.decode<BackupConfig>(config_text)
+    let .Some(config) = decoded else {
+        std.sys.Stdio.eprintln("error: $config_path does not parse as a .ddb.json backup config (destination/setname/source/sources/subdirs/filters)")
+        return .None
+    }
+    if options.destination.is_empty() && config.destination is .Some(destination) {
+        options.destination = destination.clone()
+    }
+    if options.set_name.is_none() && config.setname is .Some(setname) {
+        options.set_name = .Some(setname.clone())
+    }
+    if options.sources.is_empty() {
+        let configured_sources: Vec<BackupSource> = []
+        if config.sources is .Some(sources) {
+            for source in sources {
+                let .Some(source_dir) = source.src else {
+                    std.sys.Stdio.eprintln("error: $config_path sources entry has no src")
+                    return .None
+                }
+                let .Some(filter_rules) = config_filter_rules(source.filters ?? []) else {
+                    std.sys.Stdio.eprintln("error: $config_path filters must start with - (exclude) or + (include)")
+                    return .None
+                }
+                configured_sources.push(BackupSource {
+                    source_dir: source_dir.clone(),
+                    filter_rules: move filter_rules,
+                    subdirs: (source.subdirs ?? []).clone(),
+                })
+            }
+        }
+        if configured_sources.is_empty() && config.source is .Some(source_dir) {
+            configured_sources.push(BackupSource {
+                source_dir: source_dir.clone(),
+                filter_rules: [],
+                subdirs: [],
+            })
+        }
+        options.sources = move configured_sources
+    }
+    let .Some(global_rules) = config_filter_rules(config.filters ?? []) else {
+        std.sys.Stdio.eprintln("error: $config_path filters must start with - (exclude) or + (include)")
+        return .None
+    }
+    for rule in options.global_filter_rules {
+        global_rules.push(rule.clone())
+    }
+    options.global_filter_rules = move global_rules
+    let global_subdirs = (config.subdirs ?? []).clone()
+    for subdir in options.global_subdirs {
+        global_subdirs.push(subdir.clone())
+    }
+    options.global_subdirs = move global_subdirs
+    .Some(options)
+}
+
+test "config filter strings carry their sign" {
+    let .Some(exclude) = config_filter_rule("-node_modules") else { assert false }
+    assert !exclude.include && exclude.pattern == "node_modules"
+    let .Some(include) = config_filter_rule("+keep.log") else { assert false }
+    assert include.include && include.pattern == "keep.log"
+    assert config_filter_rule("node_modules").is_none()
+    assert config_filter_rule("-").is_none()
+}

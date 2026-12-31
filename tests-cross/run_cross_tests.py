@@ -160,11 +160,11 @@ class Implementation:
         self.command = shlex.split(command_text, posix=(os.name != "nt"))
         self.command = [part.strip('"') for part in self.command]
 
-    def run(self, arguments, timeout=300):
+    def run(self, arguments, timeout=300, cwd=None):
         completed = subprocess.run(
             self.command + [str(argument) for argument in arguments],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, timeout=timeout)
+            text=True, timeout=timeout, cwd=cwd)
         return completed
 
     def run_bytes(self, arguments, timeout=300):
@@ -174,8 +174,8 @@ class Implementation:
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             timeout=timeout)
 
-    def run_expect_success(self, arguments, what):
-        completed = self.run(arguments)
+    def run_expect_success(self, arguments, what, cwd=None):
+        completed = self.run(arguments, cwd=cwd)
         check(completed.returncode == 0,
               "%s (%s) exited %d\nstdout:\n%s\nstderr:\n%s"
               % (what, self.name, completed.returncode,
@@ -2516,12 +2516,58 @@ def case_older_than_refused(context, impl):
     source = make_basic_source(case_dir / "source")
     destination = case_dir / "destination"
     impl.backup(destination, source, set_name="work")
-    # Node parses --older-than and silently ignores it everywhere
-    # (known divergence, XFAIL there); Blood refuses loudly.
+    # --older-than was never implemented in Node either; both
+    # refuse it loudly now.
     refused = impl.run(["clean", destination, "--older-than", "30d"])
     check(refused.returncode != 0 and "older-than" in refused.stderr,
           "--older-than should refuse loudly (%s) exit %d:\n%s\n%s"
           % (impl.name, refused.returncode, refused.stdout, refused.stderr))
+
+
+def case_backup_config(context, impl):
+    # .ddb.json in cwd drives a bare backup in both
+    # implementations; --config names another file; CLI flags
+    # override; missing explicit file and invalid config refuse.
+    case_dir = context.fresh_dir("backup-config-" + impl.name)
+    write_file(case_dir / "src" / "a.txt", "alpha\n")
+    write_file(case_dir / "src" / "skip.log", "skip\n")
+    write_file(case_dir / "src" / "sub" / "b.txt", "beta\n")
+    write_file(case_dir / "other" / "c.txt", "gamma\n")
+    write_file(case_dir / ".ddb.json",
+               '{"destination": "dest", "setname": "cfgset",'
+               ' "sources": [{"src": "src", "filters": ["-*.log"]}],'
+               ' "filters": ["-sub"]}')
+    impl.run_expect_success(["backup"], "backup from .ddb.json",
+                            cwd=str(case_dir))
+    index = (case_dir / "dest" / "backups" / "cfgset.current").read_text()
+    check('"a.txt"' in index and "skip.log" not in index
+          and "b.txt" not in index,
+          ".ddb.json backup index wrong (%s):\n%s" % (impl.name, index))
+    write_file(case_dir / "alt.json",
+               '{"destination": "dest-alt", "setname": "altset",'
+               ' "source": "src"}')
+    impl.run_expect_success(
+        ["backup", "--config", "alt.json", "--set-name", "cliset",
+         "--source", str(case_dir / "other")],
+        "backup --config with CLI override", cwd=str(case_dir))
+    index = (case_dir / "dest-alt" / "backups"
+             / "cliset.current").read_text()
+    check('"c.txt"' in index and '"a.txt"' not in index,
+          "--config CLI override index wrong (%s):\n%s"
+          % (impl.name, index))
+    missing = impl.run(["backup", "--config", "nope.json"],
+                       cwd=str(case_dir))
+    check(missing.returncode != 0,
+          "missing explicit --config should refuse (%s)" % impl.name)
+    write_file(case_dir / "bad.json", "{not json")
+    bad = impl.run(["backup", "--config", "bad.json"], cwd=str(case_dir))
+    check(bad.returncode != 0,
+          "invalid --config should refuse (%s)" % impl.name)
+    write_file(case_dir / "bad2.json", '{"sources": "src"}')
+    bad2 = impl.run(["backup", "--config", "bad2.json"],
+                    cwd=str(case_dir))
+    check(bad2.returncode != 0,
+          "structurally invalid --config should refuse (%s)" % impl.name)
 
 
 def case_server_config_and_cert_spellings(context, impls):
@@ -2690,6 +2736,7 @@ CASES = [
     ("backup --clean and --no-backup", "single",
      case_backup_clean_and_no_backup),
     ("--older-than refused", "single", case_older_than_refused),
+    ("backup .ddb.json config", "single", case_backup_config),
     ("server --config and --cert spellings", "remote",
      case_server_config_and_cert_spellings),
 ]
@@ -2698,28 +2745,12 @@ CASES = [
 # expected behaviour. A failure there is reported as XFAIL (expected),
 # and a pass as XPASS so the divergence notice can be removed.
 KNOWN_DIVERGENCES = {
-    # Node ddb writes "# undefined" for --comment: create()
-    # passes the comment string to writeCommentEntry({comment}),
-    # which destructures it to undefined. Blood writes the real
-    # comment in the same position.
-    ("backup comment", "node"): "Node writes # undefined for --comment",
-    # Node parses a global --subdir into opts.filter.subdirs and
-    # never merges it into the sources, silently backing up
-    # everything; --subdir ../outside is joined blindly too.
-    ("subdir", "node"): "Node drops global --subdir, follows ../",
-    # Node ignores --userid for restore/cat/rm (list/verify honour it).
-    ("userid", "node"): "Node ignores --userid for restore/cat/rm",
-    # Node backup --clean calls clean() with no yes: preview even
-    # under --yes.
-    ("backup --clean and --no-backup", "node"):
-        "Node backup --clean previews even with --yes",
-    # Node parses --older-than and never uses it.
-    ("--older-than refused", "node"): "Node silently ignores --older-than",
-    # Empty since 2026-12-31: Node ddb adopted Blood's semantics
-    # for self-healing, cat order/corruption, directory restore,
-    # list/verify --when scope, clean/rm preview defaults and
-    # corrupt-index refusal, so every case now asserts the same
-    # behaviour for both implementations.
+    # Empty since 2026-12-31: Node ddb fixed the last divergences
+    # (--comment "# undefined", global --subdir dropped and ../
+    # followed, --userid ignored for restore/cat/rm, backup
+    # --clean previewing under --yes, --older-than silently
+    # ignored), so every case asserts the same behaviour for both
+    # implementations.
 }
 
 

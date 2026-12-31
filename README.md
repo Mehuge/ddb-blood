@@ -44,9 +44,7 @@ identical content across sources is stored once. Restore with
 `--output` merges every section under that directory, as Node
 does; `--force` restores each section to its own source root.
 `--comment TEXT` attaches a comment to the instance, written as
-a `# TEXT` line after the index header (single line only; Node
-ddb currently writes `# undefined` there, a bug in its
-writeCommentEntry call, which this reads tolerantly).
+a `# TEXT` line after the index header (single line only).
 
 `backup --verify` verifies the instance after backing up;
 `--compare` implies it and also compares every file against
@@ -78,25 +76,31 @@ Aliases `--setname`, `--instance STAMP`, `--current` and
 `--subdir DIR` (repeatable) backs up only that sub-directory of
 a source, paths still relative to the source root; placement
 follows the filter rule (after a `--source` it is that source's,
-before any `--source` it applies to every source — Node parses
-the global form and silently drops it). A `--subdir` escaping
+before any `--source` it applies to every source). A `--subdir` escaping
 its source (`../`) is refused. `list --since DATE` shows only
 instances at/after the date (partial dates pad out as Node's
 do, so `2024-08-01` is that midnight UTC); `list --sources`
 prints SOURCE roots instead of files, or under each summary
 line without `--when`. `--userid ID` scopes local
 list/verify/restore/cat/rm to a server user's
-`backups/<userid>/` indexes (Node honours it only for
-list/verify). `backup --clean` cleans orphaned blobs before
-backing up, previewing unless `--yes` (Node previews even with
-`--yes`); `backup --no-backup --verify`/`--compare` checks the
-existing instance without writing a new one. `--older-than` is
-refused: Node accepts it and silently ignores it everywhere.
+`backups/<userid>/` indexes. `backup --clean` cleans orphaned
+blobs before backing up, previewing unless `--yes`;
+`backup --no-backup --verify`/`--compare` checks the existing
+instance without writing a new one. `--older-than` is refused:
+it was never implemented in Node either, and is removed there.
 
-`server --config FILE` reads JSON (`destination`, `port`,
-`bind`, `https`, `cert`, `tlsCert`, `tlsKey`); command-line
-flags override it. Node's manual documents `--config` but its
-parser has no such flag, so there is no Node format to match.
+`backup` reads `.ddb.json` in the current directory when
+present, or the file named by `backup --config FILE`: the same
+format as Node ddb (`destination`, `setname`, `sources`
+[{`src`, `subdirs`, `filters`}], `source` fallback, global
+`subdirs`/`filters`; filter strings signed `-pattern` /
+`+pattern`). Flags override it — destination/set-name replace,
+`--source` replaces the configured sources, global rules add.
+A missing explicit file or invalid config refuses loudly.
+`server --config FILE` is a different file for a different job:
+JSON (`destination`, `port`, `bind`, `https`, `cert`,
+`tlsCert`, `tlsKey`) configuring the server, flags overriding.
+Node has no server config file; its manual used to claim one.
 Node's server spellings work too: `--https` loads
 `key.pem`/`cert.pem`, `--cert PREFIX` loads
 `<prefix>key.pem`/`<prefix>cert.pem` and implies https, a port
@@ -425,8 +429,8 @@ tests-cross/README.md.)
   `server --config`, `--cert`/`--https`/`--http` and backup
   `--clean`/`--no-backup` all work (cross-tested). Deliberately
   not carried over: `--fstype` (hash-v5 only, never v3/v4),
-  `--fast` (above), and `--older-than`, which Node parses and
-  silently ignores — here it refuses loudly.
+  `--fast` (above), and `--older-than` (never implemented;
+  refused loudly in both).
 - Symlinks and special files are skipped (counted), as in Node ddb.
 - TLS is 1.3 only (Blood's tls packages); a peer offering
   only TLS 1.2 is refused. See phase 6 below.
