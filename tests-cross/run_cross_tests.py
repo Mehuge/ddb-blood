@@ -2297,6 +2297,309 @@ def case_remote_https(context, impls):
         node_server.stop()
 
 
+
+# --------------------------------------------------------------------------
+# CLI gap cases (2026-12-31): --subdir, list --since/--sources,
+# aliases, --userid, backup --clean/--no-backup, --older-than,
+# server --config/--cert/--https/--http.
+# --------------------------------------------------------------------------
+
+def make_subdir_source(root):
+    write_file(root / "root.txt", "root\n")
+    write_file(root / "sub" / "a.txt", "a\n")
+    write_file(root / "sub" / "deep" / "c.txt", "c\n")
+    write_file(root / "other" / "b.txt", "b\n")
+    return root
+
+
+def case_subdir(context, impl):
+    case_dir = context.fresh_dir("subdir-" + impl.name)
+    source = make_subdir_source(case_dir / "source")
+    destination = case_dir / "destination"
+    impl.run_expect_success(
+        ["backup", destination, "--set-name", "work",
+         "--source", source, "--subdir", "sub"], "subdir backup")
+    entries = read_index_entries(destination, "work")
+    paths = sorted(entry["path"] for entry in entries)
+    check(paths == ["sub", "sub/a.txt", "sub/deep", "sub/deep/c.txt"],
+          "subdir index paths (%s): %r" % (impl.name, paths))
+    restored = case_dir / "restored"
+    impl.restore(destination, restored, set_name="work")
+    check((restored / "sub" / "a.txt").read_text() == "a\n",
+          "subdir restore missing sub/a.txt (%s)" % impl.name)
+    check(not (restored / "root.txt").exists()
+          and not (restored / "other").exists(),
+          "subdir restore brought in files outside sub (%s)" % impl.name)
+    # Global --subdir (before any --source) applies to every
+    # source. Node parses it and silently drops it, backing up
+    # everything (known divergence, XFAIL there).
+    global_destination = case_dir / "global-destination"
+    impl.run_expect_success(
+        ["backup", global_destination, "--set-name", "work",
+         "--subdir", "sub", "--source", source], "global subdir backup")
+    global_paths = sorted(
+        entry["path"] for entry in read_index_entries(global_destination, "work"))
+    check(global_paths == paths,
+          "global --subdir paths (%s): %r" % (impl.name, global_paths))
+    # Escaping the source is refused, not followed.
+    refused = impl.run(
+        ["backup", case_dir / "escape-destination", "--set-name", "work",
+         "--source", source, "--subdir", "../outside"])
+    check(refused.returncode != 0,
+          "--subdir ../outside should refuse (%s)" % impl.name)
+
+
+def case_cross_subdir(context, writer, reader):
+    case_dir = context.fresh_dir(
+        "cross-subdir-%s-to-%s" % (writer.name, reader.name))
+    source = make_subdir_source(case_dir / "source")
+    destination = case_dir / "destination"
+    writer.run_expect_success(
+        ["backup", destination, "--set-name", "work",
+         "--source", source, "--subdir", "sub"], "cross subdir backup")
+    reader.verify_expect_clean(destination, set_name="work")
+    restored = case_dir / "restored"
+    reader.restore(destination, restored, set_name="work")
+    check((restored / "sub" / "deep" / "c.txt").read_text() == "c\n",
+          "cross subdir restore (%s -> %s)" % (writer.name, reader.name))
+    check(not (restored / "root.txt").exists(),
+          "cross subdir restore brought in root.txt (%s -> %s)"
+          % (writer.name, reader.name))
+
+
+def case_list_since_and_sources(context, impl):
+    case_dir = context.fresh_dir("list-since-sources-" + impl.name)
+    source = make_basic_source(case_dir / "source")
+    destination = case_dir / "destination"
+    impl.backup(destination, source, set_name="work")
+    listed = impl.run_expect_success(
+        ["list", destination, "--set-name", "work",
+         "--since", "2020-01-01", "--sources"], "list --since --sources")
+    check("files" in listed.stdout and str(source) in listed.stdout,
+          "list --since --sources output (%s):\n%s"
+          % (impl.name, listed.stdout))
+    future = impl.run_expect_success(
+        ["list", destination, "--set-name", "work",
+         "--since", "2999-01-01"], "list --since future")
+    check("files" not in future.stdout,
+          "list --since 2999 should show no instances (%s):\n%s"
+          % (impl.name, future.stdout))
+    current_sources = impl.run_expect_success(
+        ["list", destination, "--set-name", "work",
+         "--when", "current", "--sources"], "list current --sources")
+    check(str(source) in current_sources.stdout
+          and "notes.txt" not in current_sources.stdout,
+          "list --when current --sources should show roots only (%s):\n%s"
+          % (impl.name, current_sources.stdout))
+    invalid = impl.run(
+        ["list", destination, "--set-name", "work", "--since", "banana"])
+    check(invalid.returncode != 0,
+          "list --since banana should fail (%s)" % impl.name)
+
+
+def case_flag_aliases(context, impl):
+    case_dir = context.fresh_dir("aliases-" + impl.name)
+    source = make_basic_source(case_dir / "source")
+    destination = case_dir / "destination"
+    impl.run_expect_success(
+        ["backup", destination, "--setname", "work",
+         "--source", source, "--verify-and-compare"],
+        "backup --setname --verify-and-compare")
+    listed = impl.run_expect_success(
+        ["list", destination, "--setname", "work", "--current"],
+        "list --setname --current")
+    check("notes.txt" in listed.stdout,
+          "list --current output (%s):\n%s" % (impl.name, listed.stdout))
+    stamps = [path.name.split(".", 1)[1]
+              for path in (destination / "backups").glob("work.*")]
+    stamp = [name for name in stamps if name not in ("current", "running")][0]
+    restored = case_dir / "restored"
+    impl.run_expect_success(
+        ["restore", destination, "--setname", "work",
+         "--instance", stamp, "--output", restored],
+        "restore --instance")
+    check_trees_match(source, restored, "restore --instance (%s)" % impl.name)
+
+
+def case_userid(context, impl):
+    case_dir = context.fresh_dir("userid-" + impl.name)
+    source = make_basic_source(case_dir / "source")
+    destination = case_dir / "destination"
+    impl.backup(destination, source, set_name="work")
+    # Move the indexes under backups/alice/, the server layout.
+    alice_dir = destination / "backups" / "alice"
+    alice_dir.mkdir(parents=True)
+    for index_file in (destination / "backups").glob("work.*"):
+        index_file.rename(alice_dir / index_file.name)
+    listed = impl.run_expect_success(
+        ["list", destination, "--userid", "alice", "--set-name", "work"],
+        "list --userid")
+    check("files" in listed.stdout,
+          "list --userid output (%s):\n%s" % (impl.name, listed.stdout))
+    verified = impl.run(
+        ["verify", destination, "--userid", "alice", "--set-name", "work"])
+    check(verified.returncode == 0
+          and not verify_reported_problem(verified),
+          "verify --userid (%s):\n%s\n%s"
+          % (impl.name, verified.stdout, verified.stderr))
+    # Node ignores --userid for restore/cat/rm, so these fail
+    # there looking at the top level (known divergence, XFAIL).
+    catted = impl.run_bytes(
+        ["cat", destination, "--userid", "alice", "--set-name", "work",
+         "notes.txt"])
+    check(catted.returncode == 0 and catted.stdout == b"hello backup\n",
+          "cat --userid (%s) exit %d out %r"
+          % (impl.name, catted.returncode, catted.stdout))
+    restored = case_dir / "restored"
+    impl.run_expect_success(
+        ["restore", destination, "--userid", "alice", "--set-name", "work",
+         "--output", restored], "restore --userid")
+    check_trees_match(source, restored, "restore --userid (%s)" % impl.name)
+    preview = impl.run_expect_success(
+        ["rm", destination, "--userid", "alice", "--set-name", "work",
+         "notes.txt"], "rm --userid preview")
+    check("WOULD REMOVE" in preview.stdout and "notes.txt" in preview.stdout,
+          "rm --userid preview (%s):\n%s" % (impl.name, preview.stdout))
+
+
+def case_backup_clean_and_no_backup(context, impl):
+    case_dir = context.fresh_dir("backup-clean-" + impl.name)
+    source = make_basic_source(case_dir / "source")
+    destination = case_dir / "destination"
+    impl.backup(destination, source, set_name="work")
+    # Plant an orphan blob: a real blob copied under a fake hash
+    # name is not well-formed content, so instead back up a file,
+    # rm it from every instance, leaving its blob orphaned.
+    write_file(source / "orphan.txt", "orphan content\n")
+    impl.backup(destination, source, set_name="work")
+    impl.run_expect_success(
+        ["rm", destination, "--set-name", "work", "--yes", "orphan.txt"],
+        "rm orphan.txt")
+    (source / "orphan.txt").unlink()
+    blobs_before = len(blob_files(destination))
+    # --clean previews by default: orphan stays.
+    preview = impl.run_expect_success(
+        ["backup", destination, "--set-name", "work",
+         "--source", source, "--clean"], "backup --clean preview")
+    check("WOULD REMOVE" in preview.stdout or "Dry run" in preview.stdout,
+          "backup --clean should preview (%s):\n%s"
+          % (impl.name, preview.stdout))
+    check(len(blob_files(destination)) == blobs_before,
+          "backup --clean preview deleted blobs (%s)" % impl.name)
+    # --clean --yes deletes the orphan before backing up. Node
+    # calls clean() with no yes and previews regardless (known
+    # divergence, XFAIL there).
+    cleaned = impl.run_expect_success(
+        ["backup", destination, "--set-name", "work",
+         "--source", source, "--clean", "--yes"], "backup --clean --yes")
+    check(len(blob_files(destination)) == blobs_before - 1,
+          "backup --clean --yes should delete 1 orphan (%s): %d -> %d"
+          % (impl.name, blobs_before, len(blob_files(destination))))
+    # --no-backup --verify checks the existing instance and
+    # writes no new one.
+    stamps_before = sorted(
+        path.name for path in (destination / "backups").glob("work.*"))
+    verified = impl.run_expect_success(
+        ["backup", destination, "--set-name", "work",
+         "--no-backup", "--verify"], "backup --no-backup --verify")
+    check("Verified" in verified.stdout,
+          "--no-backup --verify output (%s):\n%s"
+          % (impl.name, verified.stdout))
+    stamps_after = sorted(
+        path.name for path in (destination / "backups").glob("work.*"))
+    check(stamps_before == stamps_after,
+          "--no-backup wrote a new instance (%s)" % impl.name)
+
+
+def case_older_than_refused(context, impl):
+    case_dir = context.fresh_dir("older-than-" + impl.name)
+    source = make_basic_source(case_dir / "source")
+    destination = case_dir / "destination"
+    impl.backup(destination, source, set_name="work")
+    # Node parses --older-than and silently ignores it everywhere
+    # (known divergence, XFAIL there); Blood refuses loudly.
+    refused = impl.run(["clean", destination, "--older-than", "30d"])
+    check(refused.returncode != 0 and "older-than" in refused.stderr,
+          "--older-than should refuse loudly (%s) exit %d:\n%s\n%s"
+          % (impl.name, refused.returncode, refused.stdout, refused.stderr))
+
+
+def case_server_config_and_cert_spellings(context, impls):
+    """Blood server --config (JSON, flags override) and Node's
+    --cert/--https/--http spellings. Node has no --config at all
+    (its parser ignores the flag), so this is Blood-only."""
+    blood = impls["blood"]
+    root = context.fresh_dir("server-config")
+    source = make_basic_source(root / "source")
+    destination = root / "destination"
+    destination.mkdir(parents=True)
+    (destination / "auth.json").write_text(json.dumps(
+        {"keys": {"test-access-key": {"userid": "alice",
+                                      "allow": ["127.0.0.1"]}}}))
+    # Self-signed cert as <prefix>cert.pem/<prefix>key.pem.
+    cert_prefix = root / "certs" / "ddb-"
+    cert_prefix.parent.mkdir(parents=True)
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "ec",
+         "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+         "-keyout", str(cert_prefix) + "key.pem",
+         "-out", str(cert_prefix) + "cert.pem", "-days", "2",
+         "-subj", "/CN=localhost",
+         "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+         "-addext", "basicConstraints=critical,CA:FALSE",
+         "-addext", "keyUsage=critical,digitalSignature",
+         "-addext", "extendedKeyUsage=serverAuth"],
+        check=True, capture_output=True, text=True)
+    port = free_port()
+    config_path = root / "server.json"
+    config_path.write_text(json.dumps({
+        "destination": str(destination),
+        "port": port,
+        "bind": "127.0.0.1",
+        "cert": str(cert_prefix),
+    }))
+    process = subprocess.Popen(
+        blood.command + ["server", "--config", str(config_path)],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        deadline = time.time() + 30
+        while True:
+            if process.poll() is not None:
+                raise CaseFailure(
+                    "server --config exited early:\n%s"
+                    % process.stdout.read())
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=1):
+                    break
+            except OSError:
+                check(time.time() < deadline,
+                      "server --config did not start listening")
+                time.sleep(0.1)
+        url = "https://127.0.0.1:%d/" % port
+        backed_up = blood.run(
+            ["backup", url, "--source", source, "--set-name", "test",
+             "--access-key", "test-access-key",
+             "--tls-ca", str(cert_prefix) + "cert.pem"])
+        check(backed_up.returncode == 0,
+              "backup to --config/--cert https server failed:\n%s\n%s"
+              % (backed_up.stdout, backed_up.stderr))
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=10)
+    check((destination / "backups" / "alice" / "test.current").is_file(),
+          "config server did not write alice/test.current")
+    # --http contradicting --cert refuses instead of serving plain.
+    refused = subprocess.run(
+        blood.command + ["server", str(destination), "--port",
+                         str(free_port()), "--bind", "127.0.0.1",
+                         "--http", "--cert", str(cert_prefix)],
+        capture_output=True, text=True, timeout=30)
+    check(refused.returncode != 0 and "--http" in refused.stderr,
+          "--http with --cert should refuse:\n%s\n%s"
+          % (refused.stdout, refused.stderr))
+
+
 # --------------------------------------------------------------------------
 # Case registry and runner
 # --------------------------------------------------------------------------
@@ -2379,6 +2682,16 @@ CASES = [
      case_remote_v2_blood_client_blood_server),
     ("remote https blood and node servers", "remote",
      case_remote_https),
+    ("subdir", "single", case_subdir),
+    ("cross subdir", "cross", case_cross_subdir),
+    ("list --since and --sources", "single", case_list_since_and_sources),
+    ("flag aliases", "single", case_flag_aliases),
+    ("userid", "single", case_userid),
+    ("backup --clean and --no-backup", "single",
+     case_backup_clean_and_no_backup),
+    ("--older-than refused", "single", case_older_than_refused),
+    ("server --config and --cert spellings", "remote",
+     case_server_config_and_cert_spellings),
 ]
 
 # Cases where an implementation is known to diverge from the manual /
@@ -2390,6 +2703,18 @@ KNOWN_DIVERGENCES = {
     # which destructures it to undefined. Blood writes the real
     # comment in the same position.
     ("backup comment", "node"): "Node writes # undefined for --comment",
+    # Node parses a global --subdir into opts.filter.subdirs and
+    # never merges it into the sources, silently backing up
+    # everything; --subdir ../outside is joined blindly too.
+    ("subdir", "node"): "Node drops global --subdir, follows ../",
+    # Node ignores --userid for restore/cat/rm (list/verify honour it).
+    ("userid", "node"): "Node ignores --userid for restore/cat/rm",
+    # Node backup --clean calls clean() with no yes: preview even
+    # under --yes.
+    ("backup --clean and --no-backup", "node"):
+        "Node backup --clean previews even with --yes",
+    # Node parses --older-than and never uses it.
+    ("--older-than refused", "node"): "Node silently ignores --older-than",
     # Empty since 2026-12-31: Node ddb adopted Blood's semantics
     # for self-healing, cat order/corruption, directory restore,
     # list/verify --when scope, clean/rm preview defaults and

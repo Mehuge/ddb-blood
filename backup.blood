@@ -91,7 +91,7 @@ pub fn comment_is_safe(comment: str) -> bool {
     !comment.contains("\n") && !comment.contains("\r")
 }
 
-pub fn backup(sources: Vec<BackupSource>, global_filter_rules: Vec<FilterRule>, destination: str, set_name: str, comment: str, flags: BackupFlags) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+pub fn backup(sources: Vec<BackupSource>, global_filter_rules: Vec<FilterRule>, global_subdirs: Vec<str>, destination: str, set_name: str, comment: str, flags: BackupFlags) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
     if !is_safe_instance_name(set_name) {
         std.sys.Stdio.eprintln("error: unsafe set name $set_name")
         return 2
@@ -101,6 +101,12 @@ pub fn backup(sources: Vec<BackupSource>, global_filter_rules: Vec<FilterRule>, 
         return 2
     }
     for source in sources {
+        for subdir in effective_subdirs(global_subdirs, source.subdirs) {
+            if !subdir_is_safe(subdir) {
+                std.sys.Stdio.eprintln("error: --subdir $subdir must be a relative path inside its source")
+                return 2
+            }
+        }
         if normalized_path(source.source_dir) == normalized_path(destination) {
             std.sys.Stdio.eprintln("error: destination $destination is a source directory itself")
             return 2
@@ -156,7 +162,18 @@ pub fn backup(sources: Vec<BackupSource>, global_filter_rules: Vec<FilterRule>, 
         run.source_dir = source.source_dir.clone()
         run.filter_rules = effective_rules(global_filter_rules, source.filter_rules)
         index_text.push("SOURCE ${format_source_root(source.source_dir)}\n")
-        walk(source.source_dir, "", mut run, mut stats, mut index_text)?
+        let subdirs = effective_subdirs(global_subdirs, source.subdirs)
+        if subdirs.is_empty() {
+            walk(source.source_dir, "", mut run, mut stats, mut index_text)?
+        }
+        // --subdir: walk only those sub-directories, entries
+        // still relative to the source root (so the subdir name
+        // prefixes every path and there is no root entry), as in
+        // Node. Filters match against those relative paths.
+        for subdir in subdirs {
+            let subdir_relative = normalized_path(subdir)
+            walk(join_path(source.source_dir, subdir_relative), subdir_relative, mut run, mut stats, mut index_text)?
+        }
     }
     let nanoseconds_per_millisecond: u64 = 1000000
     let elapsed_ms = (std.sys.Clock.now() - started_at) / nanoseconds_per_millisecond

@@ -95,8 +95,18 @@ priv fn list_instances_in(destination: str, userid: str, mut instances: Vec<Inst
 // for verify with --when alone. An absent flag matches everything
 // on that axis.
 pub fn matching_instances(instances: Vec<InstanceRef>, set_name: Option<str>, when: Option<str>) -> Vec<InstanceRef> {
+    matching_instances_for_user(instances, set_name, when, "", false)
+}
+
+// As matching_instances, scoped to one userid when given
+// (--userid): only that user's backups/<userid>/ indexes match,
+// as Node's getLogs(setname, instance, userid) scopes it.
+pub fn matching_instances_for_user(instances: Vec<InstanceRef>, set_name: Option<str>, when: Option<str>, userid: str, scoped_to_user: bool) -> Vec<InstanceRef> {
     let matching: Vec<InstanceRef> = []
     for instance in instances {
+        if instance.userid != userid && !(userid.is_empty() && !scoped_to_user) {
+            continue
+        }
         if set_name is .Some(wanted_set) && instance.set_name != wanted_set {
             continue
         }
@@ -199,7 +209,7 @@ pub fn list_backups(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, s
 // after the first set; matching verify's --when-alone rule is the
 // consistent reading, and the difference is documented).
 priv fn list_instance_files(options: Options, instances: Vec<InstanceRef>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    let matching = matching_instances(instances, options.set_name, options.when)
+    let matching = matching_instances_for_user(instances, options.set_name, options.when, options.userid, options.userid_given)
     if matching.is_empty() {
         std.sys.Stdio.eprintln("error: no backup instance matches in ${options.destination}")
         return 1
@@ -210,6 +220,12 @@ priv fn list_instance_files(options: Options, instances: Vec<InstanceRef>) -> u8
             std.sys.Stdio.write_out("Backup Set: ${instance_set_label(instance)}\n")?
         }
         let index = read_index_instance(options.destination, instance)?
+        if options.list_sources {
+            for source_root in index_source_roots(index) {
+                std.sys.Stdio.write_out("$source_root\n")?
+            }
+            continue
+        }
         for entry in index.entries {
             if entry.kind != "F" {
                 continue
@@ -228,7 +244,7 @@ priv fn list_instance_files(options: Options, instances: Vec<InstanceRef>) -> u8
 // Node's format. current/running are not instances to summarise.
 priv fn list_instance_summaries(options: Options, instances: Vec<InstanceRef>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     if options.set_name is .Some(wanted_set) {
-        let set_exists = matching_instances(instances, options.set_name, .None).len() > 0
+        let set_exists = matching_instances_for_user(instances, options.set_name, .None, options.userid, options.userid_given).len() > 0
         if !set_exists {
             std.sys.Stdio.eprintln("error: no backup set $wanted_set in ${options.destination}")
             return 1
@@ -236,11 +252,20 @@ priv fn list_instance_summaries(options: Options, instances: Vec<InstanceRef>) -
     }
     let show_set_headers = options.set_name.is_none()
     let current_set_header = ""
+    let since_iso = since_to_iso(options.since) ?? ""
     for instance in instances {
         if !is_instance_stamp(instance.when) {
             continue
         }
+        if options.userid_given && instance.userid != options.userid {
+            continue
+        }
         if options.set_name is .Some(wanted_set) && instance.set_name != wanted_set {
+            continue
+        }
+        // --since: instances at or after the date, Node's
+        // instance.getTime() >= since.getTime().
+        if !since_iso.is_empty() && instance_stamp_to_iso(instance.when) < since_iso {
             continue
         }
         if show_set_headers && instance_set_label(instance) != current_set_header {
@@ -250,6 +275,13 @@ priv fn list_instance_summaries(options: Options, instances: Vec<InstanceRef>) -
         let index = read_index_instance(options.destination, instance)?
         let (file_count, byte_count, took_ms) = index_summary_counts(index)
         std.sys.Stdio.write_out("${instance_stamp_to_iso(instance.when)} $file_count files ${megabytes_text(byte_count)} MB took ${seconds_text(took_ms)} seconds\n")?
+        // --sources with no --when: Node prints each instance's
+        // SOURCE roots under its summary line.
+        if options.list_sources {
+            for source_root in index_source_roots(index) {
+                std.sys.Stdio.write_out("$source_root\n")?
+            }
+        }
     }
     0
 }
@@ -270,6 +302,12 @@ pub fn index_summary_counts(index: Index) -> (u64, u64, u64) {
         }
     }
     (file_count, byte_count, 0)
+}
+
+// The SOURCE roots of an index, in section order, for
+// list --sources, empty sections included as Node prints them.
+pub fn index_source_roots(index: Index) -> Vec<str> {
+    index.source_roots.clone()
 }
 
 // ----------------------------------------------------------------- cat
@@ -293,11 +331,12 @@ pub fn cat_files(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.
     let set_name = set_name_or_default(options)
     let when = when_or_current(options)
     let .Some(store) = require_store(options.destination, false)? else { return 1 }
-    if !std.sys.Fs.exists(index_path(options.destination, set_name, when))? {
+    let instance = InstanceRef { userid: options.userid.clone(), set_name: set_name.clone(), when: when.clone() }
+    if !std.sys.Fs.exists(index_path_for(options.destination, instance))? {
         std.sys.Stdio.eprintln("error: no backup instance $set_name.$when in ${options.destination}")
         return 1
     }
-    let index = read_index(options.destination, set_name, when)?
+    let index = read_index_instance(options.destination, instance)?
     for path in options.paths {
         let entry = find_entry(index, path)
         if entry is .None {
@@ -357,7 +396,7 @@ pub fn verify_scope(set_name: Option<str>, when: Option<str>, instances: Vec<Ins
         }
         let matching = matching_instances(instances, .Some(wanted_set.clone()), .Some(wanted_when.clone()))
         if matching.is_empty() {
-            return .Instances([InstanceRef { userid: "", set_name: wanted_set.clone(), when: wanted_when }])
+            return .Instances([InstanceRef { userid: matching_userid(instances), set_name: wanted_set.clone(), when: wanted_when }])
         }
         return .Instances(matching)
     }
@@ -366,6 +405,15 @@ pub fn verify_scope(set_name: Option<str>, when: Option<str>, instances: Vec<Ins
         return .NoMatch
     }
     .Instances(matching)
+}
+
+// The userid every instance in a pre-scoped list shares, for
+// naming a missing instance in the right directory.
+pub fn matching_userid(instances: Vec<InstanceRef>) -> str {
+    if instances.is_empty() {
+        return ""
+    }
+    instances[0].userid.clone()
 }
 
 pub fn verify(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
@@ -389,7 +437,14 @@ pub fn verify_report(options: Options, mut report: str) -> u8 needs { std.sys.Fs
         std.sys.Stdio.eprintln("error: verify --compare needs --set-name or --when")
         return 2
     }
-    let instances = list_instances(store.destination)?
+    let all_instances = list_instances(store.destination)?
+    // --userid scopes verify to that user's indexes, as Node's
+    // getLogs(..., userid) does; whole-store fsck stays whole
+    // store (it checks blobs, which are shared).
+    let instances = all_instances.clone()
+    if options.userid_given && (options.set_name.is_some() || options.when.is_some()) {
+        instances = matching_instances_for_user(all_instances, .None, .None, options.userid, true)
+    }
     match verify_scope(options.set_name, options.when, instances) {
         .WholeStore => fsck_store_report(store, options.verbose, mut report)?,
         .NoMatch => {

@@ -42,6 +42,70 @@ pub struct AuthAccount {
     pub allow: Option<Vec<str>>
 }
 
+// server --config FILE: JSON with any of destination (or dest),
+// port, bind, https, cert, tlsCert, tlsKey. Node's manual
+// documents --config but its parser has no such flag and its
+// config loader is broken, so there is no Node format to match;
+// this is the obvious one, and command-line flags override it.
+@derive(std.Json)
+pub struct ServerConfig {
+    pub destination: Option<str>
+    pub dest: Option<str>
+    pub port: Option<u64>
+    pub bind: Option<str>
+    pub https: Option<bool>
+    pub cert: Option<str>
+    pub tlsCert: Option<str>
+    pub tlsKey: Option<str>
+}
+
+pub fn apply_server_config(move options: Options) -> Option<Options> needs { std.sys.Fs, std.sys.Stdio } {
+    let config_read: Option<str> = try std.sys.Fs.read_text(options.config_path)
+    let .Some(config_text) = config_read else {
+        std.sys.Stdio.eprintln("error: cannot read --config file ${options.config_path}")
+        return .None
+    }
+    let decoded: Option<ServerConfig> = try std.json.decode<ServerConfig>(config_text)
+    let .Some(config) = decoded else {
+        std.sys.Stdio.eprintln("error: --config file ${options.config_path} does not parse as JSON with destination/port/bind/https/cert fields")
+        return .None
+    }
+    if options.destination.is_empty() {
+        if config.destination is .Some(destination) {
+            options.destination = destination.clone()
+        }
+        if options.destination.is_empty() && config.dest is .Some(destination) {
+            options.destination = destination.clone()
+        }
+    }
+    if !options.port_given && config.port is .Some(port) {
+        if port == 0 || port > 65535 {
+            std.sys.Stdio.eprintln("error: --config port $port is not a valid port")
+            return .None
+        }
+        options.port = port
+    }
+    if !options.bind_given && config.bind is .Some(bind_address) {
+        options.bind_address = bind_address.clone()
+    }
+    if options.https.is_none() && config.https is .Some(https) {
+        options.https = .Some(https)
+    }
+    if options.cert_prefix.is_empty() && config.cert is .Some(cert_prefix) {
+        options.cert_prefix = cert_prefix.clone()
+        if options.https.is_none() {
+            options.https = .Some(true)
+        }
+    }
+    if options.tls_cert_path.is_empty() && config.tlsCert is .Some(tls_cert_path) {
+        options.tls_cert_path = tls_cert_path.clone()
+    }
+    if options.tls_key_path.is_empty() && config.tlsKey is .Some(tls_key_path) {
+        options.tls_key_path = tls_key_path.clone()
+    }
+    .Some(options)
+}
+
 @derive(std.Json)
 pub struct AuthFile {
     pub keys: Map<str, AuthAccount>
@@ -73,21 +137,36 @@ pub const largest_index_body: u64 = 268435456
 // The outer Option is "refuse to start"; the inner is the
 // identity, absent for a plain server.
 priv fn load_tls_server(options: Options) -> Option<Option<tls.Server>> needs { std.sys.Fs, std.sys.Stdio, tls.Tls } {
-    if options.tls_cert_path.is_empty() && options.tls_key_path.is_empty() {
-        return .Some(.None)
+    // Node spellings: --https loads key.pem/cert.pem (or
+    // <prefix>key.pem/<prefix>cert.pem under --cert PREFIX),
+    // --http is plain, and a port ending in 443 implies https.
+    // --tls-cert/--tls-key name the files directly and win.
+    let wants_https = options.https ?? (options.port % 1000 == 443)
+    let tls_cert_path = options.tls_cert_path.clone()
+    let tls_key_path = options.tls_key_path.clone()
+    if tls_cert_path.is_empty() && tls_key_path.is_empty() {
+        if !wants_https {
+            return .Some(.None)
+        }
+        tls_cert_path = "${options.cert_prefix}cert.pem"
+        tls_key_path = "${options.cert_prefix}key.pem"
     }
-    if options.tls_cert_path.is_empty() || options.tls_key_path.is_empty() {
+    if options.http_given && (!options.tls_cert_path.is_empty() || !options.cert_prefix.is_empty()) {
+        std.sys.Stdio.eprintln("error: --http contradicts --cert/--tls-cert; pick one")
+        return .None
+    }
+    if tls_cert_path.is_empty() || tls_key_path.is_empty() {
         std.sys.Stdio.eprintln("error: --tls-cert and --tls-key must be given together")
         return .None
     }
-    let cert_read = try std.sys.Fs.read(options.tls_cert_path)
+    let cert_read = try std.sys.Fs.read(tls_cert_path)
     let .Ok(cert_pem) = cert_read else {
-        std.sys.Stdio.eprintln("error: cannot read --tls-cert file ${options.tls_cert_path}")
+        std.sys.Stdio.eprintln("error: cannot read TLS certificate file ${tls_cert_path} (--tls-cert, or --https/--cert key.pem/cert.pem)")
         return .None
     }
-    let key_read = try std.sys.Fs.read(options.tls_key_path)
+    let key_read = try std.sys.Fs.read(tls_key_path)
     let .Ok(key_pem) = key_read else {
-        std.sys.Stdio.eprintln("error: cannot read --tls-key file ${options.tls_key_path}")
+        std.sys.Stdio.eprintln("error: cannot read TLS key file ${tls_key_path} (--tls-key, or --https/--cert key.pem/cert.pem)")
         return .None
     }
     // No SNI names: one identity, served as the fallback whatever
@@ -524,6 +603,7 @@ priv fn server_command_options(destination: str, yes: bool) -> Options {
         command: "",
         sources: [],
         global_filter_rules: [],
+        global_subdirs: [],
         destination: destination.clone(),
         output_dir: "",
         set_name: .None,
@@ -548,6 +628,19 @@ priv fn server_command_options(destination: str, yes: bool) -> Options {
         tls_cert_path: "",
         tls_key_path: "",
         tls_ca_path: "",
+        since: "",
+        list_sources: false,
+        userid: "",
+        userid_given: false,
+        config_path: "",
+        https: .None,
+        http_given: false,
+        cert_prefix: "",
+        port_given: false,
+        bind_given: false,
+        clean_before_backup: false,
+        no_backup: false,
+        older_than: "",
     }
 }
 

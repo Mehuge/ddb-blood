@@ -368,6 +368,18 @@ pub fn remote_command(options: Options) -> u8 needs { std.sys.Fs, std.sys.FsSys,
         std.sys.Stdio.eprintln("error: --compare is not supported for a remote destination; verify locally or restore and compare")
         return 2
     }
+    if !options.userid.is_empty() {
+        std.sys.Stdio.eprintln("error: --userid is a local-store option; remotely the access key decides whose backups you see")
+        return 2
+    }
+    for source in options.sources {
+        for subdir in effective_subdirs(options.global_subdirs, source.subdirs) {
+            if !subdir_is_safe(subdir) {
+                std.sys.Stdio.eprintln("error: --subdir $subdir must be a relative path inside its source")
+                return 2
+            }
+        }
+    }
     let .Some(session) = connect_remote(options)? else { return 1 }
     let exit_code = try {
         let code: u8 = 1
@@ -391,6 +403,27 @@ pub fn remote_command(options: Options) -> u8 needs { std.sys.Fs, std.sys.FsSys,
 
 priv fn remote_command_v1(options: Options, session: RemoteSession) -> u8 needs { std.sys.Fs, std.sys.FsSys, OwnershipSys, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Stdio, std.sys.Random, tls.Tls } fails { std.sys.IoError, std.Malformed, std.os.Errno, tls.Error } {
     if options.command == "backup" {
+        if options.clean_before_backup {
+            let clean_exit_code = remote_clean_v1(options, session)?
+            if clean_exit_code != 0 {
+                return clean_exit_code
+            }
+        }
+        if options.no_backup {
+            if !options.verify_after_backup {
+                if options.clean_before_backup {
+                    return 0
+                }
+                std.sys.Stdio.eprintln("error: --no-backup needs --verify, --compare or --clean, or there is nothing to do")
+                return 2
+            }
+            let verify_options = options.clone()
+            verify_options.set_name = .Some(set_name_or_default(options))
+            if verify_options.when.is_none() {
+                verify_options.when = .Some("current")
+            }
+            return remote_verify_v1(verify_options, session)?
+        }
         let backup_exit_code = remote_backup_v1(options, session)?
         if backup_exit_code != 0 || !options.verify_after_backup {
             return backup_exit_code
@@ -531,7 +564,14 @@ priv fn remote_backup_v1(options: Options, session: RemoteSession) -> u8 needs {
             std.sys.Stdio.eprintln("error: server refused the backup source entry")
             return 1
         }
-        remote_walk_v1(source.source_dir, "", mut run, mut stats)?
+        let subdirs = effective_subdirs(options.global_subdirs, source.subdirs)
+        if subdirs.is_empty() {
+            remote_walk_v1(source.source_dir, "", mut run, mut stats)?
+        }
+        for subdir in subdirs {
+            let subdir_relative = normalized_path(subdir)
+            remote_walk_v1(join_path(source.source_dir, subdir_relative), subdir_relative, mut run, mut stats)?
+        }
     }
     let elapsed_ms = (std.sys.Clock.now() - started_at) / 1000000
     let finish_reply = remote_request(session, "POST", "/backup/finish/${url_segment(set_name)}", .Some("OK ${stats_json(stats, elapsed_ms)}"))?
@@ -906,6 +946,12 @@ pub fn remote_restore_index(options: Options, session: RemoteSession, index: Ind
 }
 
 priv fn remote_list_v1(options: Options, session: RemoteSession) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, tls.Tls } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
+    if !options.since.is_empty() || options.list_sources {
+        // Node's client never sends --since/--sources and its
+        // server list endpoint does not read them.
+        std.sys.Stdio.eprintln("error: list --since/--sources is not supported by a Node ddb (v1) server")
+        return 1
+    }
     let path = "/list"
     if options.set_name is .Some(set_name) {
         path.push("/${url_segment(set_name)}")
@@ -1022,6 +1068,27 @@ test "url segment encoding" {
 
 priv fn remote_command_v2(options: Options, session: RemoteSession) -> u8 needs { std.sys.Fs, std.sys.FsSys, OwnershipSys, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, tls.Tls } fails { std.sys.IoError, std.Malformed, std.os.Errno, tls.Error } {
     if options.command == "backup" {
+        if options.clean_before_backup {
+            let clean_exit_code = remote_clean_v2(options, session)?
+            if clean_exit_code != 0 {
+                return clean_exit_code
+            }
+        }
+        if options.no_backup {
+            if !options.verify_after_backup {
+                if options.clean_before_backup {
+                    return 0
+                }
+                std.sys.Stdio.eprintln("error: --no-backup needs --verify, --compare or --clean, or there is nothing to do")
+                return 2
+            }
+            let verify_options = options.clone()
+            verify_options.set_name = .Some(set_name_or_default(options))
+            if verify_options.when.is_none() {
+                verify_options.when = .Some("current")
+            }
+            return remote_verify_v2(verify_options, session)?
+        }
         let backup_exit_code = remote_backup_v2(options, session)?
         if backup_exit_code != 0 || !options.verify_after_backup {
             return backup_exit_code
@@ -1134,7 +1201,14 @@ priv fn remote_backup_v2(options: Options, session: RemoteSession) -> u8 needs {
         run.source_dir = source.source_dir.clone()
         run.filter_rules = effective_rules(options.global_filter_rules, source.filter_rules)
         index_text.push("SOURCE ${format_source_root(source.source_dir)}\n")
-        remote_walk_v2(source.source_dir, "", mut run, mut stats, mut index_text)?
+        let subdirs = effective_subdirs(options.global_subdirs, source.subdirs)
+        if subdirs.is_empty() {
+            remote_walk_v2(source.source_dir, "", mut run, mut stats, mut index_text)?
+        }
+        for subdir in subdirs {
+            let subdir_relative = normalized_path(subdir)
+            remote_walk_v2(join_path(source.source_dir, subdir_relative), subdir_relative, mut run, mut stats, mut index_text)?
+        }
     }
     // Batch has: one request for every candidate blob. The server
     // answers with the missing-or-corrupt subset.
@@ -1423,6 +1497,12 @@ priv fn remote_list_v2(options: Options, session: RemoteSession) -> u8 needs { s
                 std.sys.Stdio.eprintln("error: cannot fetch index ${instance.set_name}.${instance.when}")
                 return 1
             }
+            if options.list_sources {
+                for source_root in index_source_roots(index) {
+                    std.sys.Stdio.write_out("$source_root\n")?
+                }
+                continue
+            }
             for entry in index.entries {
                 if entry.kind != "F" {
                     continue
@@ -1442,11 +1522,15 @@ priv fn remote_list_v2(options: Options, session: RemoteSession) -> u8 needs { s
         }
     }
     let current_set_header = ""
+    let since_iso = since_to_iso(options.since) ?? ""
     for instance in instances {
         if !is_instance_stamp(instance.when) {
             continue
         }
         if options.set_name is .Some(wanted_set) && instance.set_name != wanted_set {
+            continue
+        }
+        if !since_iso.is_empty() && instance_stamp_to_iso(instance.when) < since_iso {
             continue
         }
         if options.set_name.is_none() && instance.set_name != current_set_header {
@@ -1459,6 +1543,11 @@ priv fn remote_list_v2(options: Options, session: RemoteSession) -> u8 needs { s
         }
         let (file_count, byte_count, took_ms) = index_summary_counts(index)
         std.sys.Stdio.write_out("${instance_stamp_to_iso(instance.when)} $file_count files ${megabytes_text(byte_count)} MB took ${seconds_text(took_ms)} seconds\n")?
+        if options.list_sources {
+            for source_root in index_source_roots(index) {
+                std.sys.Stdio.write_out("$source_root\n")?
+            }
+        }
     }
     0
 }

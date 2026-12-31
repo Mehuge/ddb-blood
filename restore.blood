@@ -2,6 +2,9 @@ namespace ddb_blood
 
 pub struct Index {
     pub source_root: str
+    // Every SOURCE root in section order, empty sections
+    // included, for list --sources.
+    pub source_roots: Vec<str> = []
     // The "# text" comment line after the header, when present.
     pub comment: str = ""
 
@@ -48,6 +51,7 @@ pub fn parse_index_text(index_text: str) -> Index needs { std.sys.Stdio } fails 
     let source_root = ""
     let comment = ""
     let current_source_root = ""
+    let source_roots: Vec<str> = []
     let entries: Vec<Entry> = []
     let stats: Option<IndexStats> = .None
     for line in index_text.lines() {
@@ -76,6 +80,7 @@ pub fn parse_index_text(index_text: str) -> Index needs { std.sys.Stdio } fails 
             // Index.source_root keeps the first for callers that
             // only need a representative root.
             current_source_root = parse_source_root(line[7..line.len()].clone())
+            source_roots.push(current_source_root.clone())
             if source_root.is_empty() {
                 source_root = current_source_root.clone()
             }
@@ -88,7 +93,7 @@ pub fn parse_index_text(index_text: str) -> Index needs { std.sys.Stdio } fails 
         entry.source_root = current_source_root.clone()
         entries.push(entry)
     }
-    Index { source_root: source_root, comment: comment, entries: entries, stats: stats }
+    Index { source_root: source_root, source_roots: source_roots, comment: comment, entries: entries, stats: stats }
 }
 
 pub fn parse_index_stats(stats_json: str) -> Option<IndexStats> {
@@ -265,11 +270,12 @@ pub fn restore(options: Options) -> u8 needs { std.sys.Fs, std.sys.FsSys, Owners
         std.sys.Stdio.eprintln("error: cowardly refusing to restore backup over source, use either --output or --force")
         return 1
     }
-    if !std.sys.Fs.exists(index_path(options.destination, set_name, when))? {
+    let instance = InstanceRef { userid: options.userid.clone(), set_name: set_name.clone(), when: when.clone() }
+    if !std.sys.Fs.exists(index_path_for(options.destination, instance))? {
         std.sys.Stdio.eprintln("error: no backup instance $set_name.$when in ${options.destination}")
         return 1
     }
-    let index = read_index(options.destination, set_name, when)?
+    let index = read_index_instance(options.destination, instance)?
     let .Some(output_root) = restore_output_root(options.output_dir, index.source_root, options.force) else {
         std.sys.Stdio.eprintln("error: missing root (corrupt instance?) use --output to override")
         return 1

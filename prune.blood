@@ -378,7 +378,7 @@ pub fn set_index_mtime_to_stamp(destination: str, instance: InstanceRef, stamp: 
 
 pub fn rm_entries(options: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let report = ""
-    let exit_code = rm_entries_report(options, "", mut report)?
+    let exit_code = rm_entries_report(options, options.userid, mut report)?
     std.sys.Stdio.write_out(report)?
     exit_code
 }

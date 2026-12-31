@@ -72,6 +72,37 @@ works on verify/restore, below). Which set/instance a command
 acts on when the flags are omitted differs by command — see
 verify and rm below; backup, restore and cat default to set
 `default`, instance `current`, and list defaults to every set.
+Aliases `--setname`, `--instance STAMP`, `--current` and
+`--verify-and-compare` work as in Node.
+
+`--subdir DIR` (repeatable) backs up only that sub-directory of
+a source, paths still relative to the source root; placement
+follows the filter rule (after a `--source` it is that source's,
+before any `--source` it applies to every source — Node parses
+the global form and silently drops it). A `--subdir` escaping
+its source (`../`) is refused. `list --since DATE` shows only
+instances at/after the date (partial dates pad out as Node's
+do, so `2024-08-01` is that midnight UTC); `list --sources`
+prints SOURCE roots instead of files, or under each summary
+line without `--when`. `--userid ID` scopes local
+list/verify/restore/cat/rm to a server user's
+`backups/<userid>/` indexes (Node honours it only for
+list/verify). `backup --clean` cleans orphaned blobs before
+backing up, previewing unless `--yes` (Node previews even with
+`--yes`); `backup --no-backup --verify`/`--compare` checks the
+existing instance without writing a new one. `--older-than` is
+refused: Node accepts it and silently ignores it everywhere.
+
+`server --config FILE` reads JSON (`destination`, `port`,
+`bind`, `https`, `cert`, `tlsCert`, `tlsKey`); command-line
+flags override it. Node's manual documents `--config` but its
+parser has no such flag, so there is no Node format to match.
+Node's server spellings work too: `--https` loads
+`key.pem`/`cert.pem`, `--cert PREFIX` loads
+`<prefix>key.pem`/`<prefix>cert.pem` and implies https, a port
+ending in 443 implies https, and `--http` is plain (refused
+alongside `--cert`/`--tls-cert` rather than silently serving
+plain). `--tls-cert`/`--tls-key` name the files directly.
 
 Include/exclude patterns follow Node ddb's `filter.js` with
 gitignore-style anchoring (ruled 2026-12-31; both implementations
@@ -389,6 +420,13 @@ tests-cross/README.md.)
 
 ## Known gaps vs Node ddb
 
+- None in the CLI surface as of 2026-12-31: `--subdir`,
+  `list --since`/`--sources`, the flag aliases, `--userid`,
+  `server --config`, `--cert`/`--https`/`--http` and backup
+  `--clean`/`--no-backup` all work (cross-tested). Deliberately
+  not carried over: `--fstype` (hash-v5 only, never v3/v4),
+  `--fast` (above), and `--older-than`, which Node parses and
+  silently ignores — here it refuses loudly.
 - Symlinks and special files are skipped (counted), as in Node ddb.
 - TLS is 1.3 only (Blood's tls packages); a peer offering
   only TLS 1.2 is refused. See phase 6 below.

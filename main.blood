@@ -3,16 +3,20 @@ namespace ddb_blood
 pub fn usage() -> str {
     """
 ddb (Blood rewrite, hash-v5)
-  ddb backup  DEST --source SRC [--source SRC]... [--set-name NAME] [--exclude PATTERN] [--include PATTERN]... [--comment TEXT] [--verify] [--compare] [--deep-scan] [--check-hash] [--verbose] [--terse]
-               --exclude/--include after a --source apply to that source only;
-               before any --source they apply to every source
-  ddb restore DEST [--output DIR] [--force] [--set-name NAME] [--when current|STAMP] [--exclude PATTERN] [--include PATTERN]... [--verbose]
-  ddb verify  DEST [--set-name NAME] [--when current|STAMP] [--compare] [--compare-with DIR] [--verbose]
-  ddb list    DEST [--set-name NAME] [--when current|STAMP] [--exclude PATTERN] [--include PATTERN]...
-  ddb cat     DEST [--set-name NAME] [--when current|STAMP] PATH...
+  ddb backup  DEST --source SRC [--source SRC]... [--set-name NAME] [--exclude PATTERN] [--include PATTERN]... [--subdir DIR]... [--comment TEXT] [--verify] [--compare] [--clean] [--no-backup] [--deep-scan] [--check-hash] [--verbose] [--terse]
+               --exclude/--include/--subdir after a --source apply to that
+               source only; before any --source they apply to every source
+  ddb restore DEST [--output DIR] [--force] [--set-name NAME] [--when current|STAMP] [--userid ID] [--exclude PATTERN] [--include PATTERN]... [--verbose]
+  ddb verify  DEST [--set-name NAME] [--when current|STAMP] [--userid ID] [--compare] [--compare-with DIR] [--verbose]
+  ddb list    DEST [--set-name NAME] [--when current|STAMP] [--userid ID] [--since DATE] [--sources] [--exclude PATTERN] [--include PATTERN]...
+  ddb cat     DEST [--set-name NAME] [--when current|STAMP] [--userid ID] PATH...
   ddb clean   DEST [--dry-run] [--yes]
-  ddb rm      DEST [--set-name NAME] [--when current|STAMP|all] [--dry-run] [--yes] PATH...
-  ddb server  DEST [--port PORT] [--bind ADDRESS] [--tls-cert FILE --tls-key FILE]
+  ddb rm      DEST [--set-name NAME] [--when current|STAMP|all] [--userid ID] [--dry-run] [--yes] PATH...
+  ddb server  [DEST] [--config FILE] [--port PORT] [--bind ADDRESS] [--http | --https [--cert PREFIX] | --tls-cert FILE --tls-key FILE]
+
+--setname, --instance STAMP, --current and --verify-and-compare are
+aliases for --set-name, --when, --when current and --compare.
+--userid selects a server user's backups/<userid>/ indexes locally.
 
 DEST is a local directory or http://host:port/ / https://host:port/
 for a remote server. Remote commands take --access-key KEY;
@@ -31,12 +35,17 @@ and only delete with --yes.
 pub struct BackupSource {
     pub source_dir: str
     pub filter_rules: Vec<FilterRule>
+    // --subdir values that followed this --source: only those
+    // sub-directories of the source are backed up, paths still
+    // relative to the source root, as in Node ddb.
+    pub subdirs: Vec<str>
 }
 
 pub struct Options {
     pub command: str
     pub sources: Vec<BackupSource>
     pub global_filter_rules: Vec<FilterRule>
+    pub global_subdirs: Vec<str>
     pub destination: str
     pub output_dir: str
     // .None means the flag was not given at all, which is not the
@@ -88,6 +97,34 @@ pub struct Options {
     pub tls_cert_path: str
     pub tls_key_path: str
     pub tls_ca_path: str
+    // list: --since DATE keeps instances at/after it (Node pads a
+    // partial date out to a full ISO timestamp); --sources prints
+    // SOURCE roots instead of files/summaries alone.
+    pub since: str
+    pub list_sources: bool
+    // --userid: operate on backups/<userid>/ locally.
+    pub userid: str
+    pub userid_given: bool
+    // server --config FILE (JSON; flags override it), and Node's
+    // --https/--http/--cert spellings. https is .None when neither
+    // spelling was given, so config and the port-443 rule can fill
+    // it in; cert_prefix is Node's filename prefix for key.pem /
+    // cert.pem.
+    pub config_path: str
+    pub https: Option<bool>
+    pub http_given: bool
+    pub cert_prefix: str
+    pub port_given: bool
+    pub bind_given: bool
+    // backup --clean cleans orphaned blobs before backing up
+    // (preview unless --yes); --no-backup skips the backup itself,
+    // leaving --clean/--verify/--compare to run against what is
+    // already there, as in Node.
+    pub clean_before_backup: bool
+    pub no_backup: bool
+    // --older-than is parsed only so it can be refused loudly:
+    // Node accepts and silently ignores it everywhere.
+    pub older_than: str
 }
 
 // .None means the arguments were not understood: an unknown flag, a flag
@@ -99,6 +136,7 @@ pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
         command: "",
         sources: [],
         global_filter_rules: [],
+        global_subdirs: [],
         destination: "",
         output_dir: "",
         set_name: .None,
@@ -123,6 +161,19 @@ pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
         tls_cert_path: "",
         tls_key_path: "",
         tls_ca_path: "",
+        since: "",
+        list_sources: false,
+        userid: "",
+        userid_given: false,
+        config_path: "",
+        https: .None,
+        http_given: false,
+        cert_prefix: "",
+        port_given: false,
+        bind_given: false,
+        clean_before_backup: false,
+        no_backup: false,
+        older_than: "",
     }
     let argument_index: u64 = 0
     while argument_index < arguments.len() {
@@ -167,9 +218,41 @@ pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
             argument_index += 1
             continue
         }
-        if argument == "--compare" {
+        if argument == "--compare" || argument == "--verify-and-compare" {
             options.compare = true
             options.verify_after_backup = true
+            argument_index += 1
+            continue
+        }
+        if argument == "--current" {
+            options.when = .Some("current")
+            argument_index += 1
+            continue
+        }
+        if argument == "--sources" {
+            options.list_sources = true
+            argument_index += 1
+            continue
+        }
+        if argument == "--clean" {
+            options.clean_before_backup = true
+            argument_index += 1
+            continue
+        }
+        if argument == "--no-backup" {
+            options.no_backup = true
+            argument_index += 1
+            continue
+        }
+        if argument == "--https" {
+            options.https = .Some(true)
+            options.http_given = false
+            argument_index += 1
+            continue
+        }
+        if argument == "--http" {
+            options.https = .Some(false)
+            options.http_given = true
             argument_index += 1
             continue
         }
@@ -200,13 +283,27 @@ pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
                 consumed = 2
             }
             match flag_name {
-                "--source" => options.sources.push(BackupSource { source_dir: flag_value.clone(), filter_rules: [] }),
-                "--from" => options.sources.push(BackupSource { source_dir: flag_value.clone(), filter_rules: [] }),
+                "--source" => options.sources.push(BackupSource { source_dir: flag_value.clone(), filter_rules: [], subdirs: [] }),
+                "--from" => options.sources.push(BackupSource { source_dir: flag_value.clone(), filter_rules: [], subdirs: [] }),
                 "--dest" => options.destination = flag_value.clone(),
                 "--to" => options.destination = flag_value.clone(),
                 "--output" => options.output_dir = flag_value.clone(),
                 "--set-name" => options.set_name = .Some(flag_value.clone()),
+                "--setname" => options.set_name = .Some(flag_value.clone()),
                 "--when" => options.when = .Some(flag_value.clone()),
+                "--instance" => options.when = .Some(flag_value.clone()),
+                "--subdir" => add_subdir(mut options, flag_value.clone()),
+                "--since" => options.since = flag_value.clone(),
+                "--userid" => {
+                    options.userid = flag_value.clone()
+                    options.userid_given = true
+                },
+                "--config" => options.config_path = flag_value.clone(),
+                "--cert" => {
+                    options.cert_prefix = flag_value.clone()
+                    options.https = .Some(true)
+                },
+                "--older-than" => options.older_than = flag_value.clone(),
                 "--exclude" => add_filter_rule(mut options, move exclude_rule(flag_value)),
                 "--include" => add_filter_rule(mut options, move include_rule(flag_value)),
                 "--comment" => options.comment = flag_value.clone(),
@@ -216,7 +313,10 @@ pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
                     options.verify_after_backup = true
                 },
                 "--access-key" => options.access_key = flag_value.clone(),
-                "--bind" => options.bind_address = flag_value.clone(),
+                "--bind" => {
+                    options.bind_address = flag_value.clone()
+                    options.bind_given = true
+                },
                 "--tls-cert" => options.tls_cert_path = flag_value.clone(),
                 "--tls-key" => options.tls_key_path = flag_value.clone(),
                 "--tls-ca" => options.tls_ca_path = flag_value.clone(),
@@ -226,6 +326,7 @@ pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
                         return .None
                     }
                     options.port = port
+                    options.port_given = true
                 },
                 _ => return .None,
             }
@@ -243,7 +344,7 @@ pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
             continue
         }
         if options.command == "backup" && options.sources.is_empty() {
-            options.sources.push(BackupSource { source_dir: argument.clone(), filter_rules: [] })
+            options.sources.push(BackupSource { source_dir: argument.clone(), filter_rules: [], subdirs: [] })
             argument_index += 1
             continue
         }
@@ -271,6 +372,87 @@ pub fn add_filter_rule(mut options: Options, move rule: FilterRule) {
     options.sources[last_source_index].filter_rules.push(move rule)
 }
 
+// A --subdir belongs to the most recent --source, or to every
+// source when it came before any --source. Node ddb parses the
+// global form into opts.filter.subdirs and then never merges it
+// into the sources, silently backing up everything; here global
+// means global, as the manual's placement rule implies.
+pub fn add_subdir(mut options: Options, subdir: str) {
+    if options.sources.is_empty() {
+        options.global_subdirs.push(subdir.clone())
+        return
+    }
+    let last_source_index = options.sources.len() - 1
+    options.sources[last_source_index].subdirs.push(subdir.clone())
+}
+
+// The sub-directories to walk for one source: global --subdir
+// values first, then the source's own. Empty means the whole
+// source, as in Node.
+pub fn effective_subdirs(global_subdirs: Vec<str>, source_subdirs: Vec<str>) -> Vec<str> {
+    let subdirs = global_subdirs.clone()
+    for subdir in source_subdirs {
+        subdirs.push(subdir.clone())
+    }
+    subdirs
+}
+
+// A --subdir must stay inside its source: relative, and no ".."
+// component climbing out. Node joins it blindly, so --subdir
+// ../elsewhere backs up outside the SOURCE root under paths that
+// restore outside the output directory; refuse instead.
+pub fn subdir_is_safe(subdir: str) -> bool {
+    if subdir.is_empty() || subdir.starts_with("/") || subdir.starts_with("\\") {
+        return false
+    }
+    for component in subdir.replace("\\", "/").split("/") {
+        if component == ".." {
+            return false
+        }
+    }
+    true
+}
+
+// Node's --since: a partial date is padded out with the tail of
+// 1970-01-01T00:00:00.000Z, so 2024-08-01 means that midnight UTC
+// and 2024 means 2024-01-01. Returns the padded ISO text, or
+// .None when it is not a date at all. Comparison against instance
+// stamps is lexicographic on the ISO text, which is chronological
+// for this fixed format.
+pub fn since_to_iso(since: str) -> Option<str> {
+    if since.is_empty() || since.len() > 24 {
+        return .None
+    }
+    let padded = since.clone()
+    if padded.len() < 24 {
+        padded.push("1970-01-01T00:00:00.000Z"[padded.len()..24])
+    }
+    if !iso_date_is_valid(padded) {
+        return .None
+    }
+    .Some(padded)
+}
+
+pub fn iso_date_is_valid(iso: str) -> bool {
+    if iso.len() != 24 || iso[4..5] != "-" || iso[7..8] != "-" || iso[10..11] != "T" || iso[13..14] != ":" || iso[16..17] != ":" || iso[19..20] != "." || iso[23..24] != "Z" {
+        return false
+    }
+    for character_index in 0..23 {
+        if character_index == 4 || character_index == 7 || character_index == 10 || character_index == 13 || character_index == 16 || character_index == 19 {
+            continue
+        }
+        if !"0123456789".contains(iso[character_index..character_index + 1]) {
+            return false
+        }
+    }
+    let month = parse_count(iso[5..7]) ?? 0
+    let day = parse_count(iso[8..10]) ?? 0
+    let hour = parse_count(iso[11..13]) ?? 99
+    let minute = parse_count(iso[14..16]) ?? 99
+    let second = parse_count(iso[17..19]) ?? 99
+    month >= 1 && month <= 12 && day >= 1 && day <= 31 && hour <= 23 && minute <= 59 && second <= 60
+}
+
 // The set a command acts on when --set-name was not given, for the
 // commands where omitting it means the default set (backup, restore,
 // cat). Verify and list treat omission differently; see Options.
@@ -293,6 +475,20 @@ pub fn run(arguments: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, Ownersh
         std.sys.Stdio.eprintln(usage())
         return 2
     }
+    if !options.older_than.is_empty() {
+        // Node parses --older-than and never uses it, anywhere.
+        // Refusing beats silently doing nothing with it.
+        std.sys.Stdio.eprintln("error: --older-than is not supported (Node ddb accepts it and silently ignores it)")
+        return 2
+    }
+    if !options.userid.is_empty() && !is_safe_instance_name(options.userid) {
+        std.sys.Stdio.eprintln("error: unsafe --userid ${options.userid}")
+        return 2
+    }
+    if !options.since.is_empty() && since_to_iso(options.since).is_none() {
+        std.sys.Stdio.eprintln("error: --since date is invalid")
+        return 2
+    }
     if is_remote_destination(options.destination) {
         if options.command == "server" {
             std.sys.Stdio.eprintln("error: server needs a local DEST directory")
@@ -301,18 +497,52 @@ pub fn run(arguments: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, Ownersh
         return remote_command(options)?
     }
     if options.command == "server" {
+        if !options.config_path.is_empty() {
+            let .Some(configured) = apply_server_config(move options) else { return 2 }
+            options = configured
+        }
         if options.destination.is_empty() {
-            std.sys.Stdio.eprintln("error: server needs DEST")
+            std.sys.Stdio.eprintln("error: server needs DEST (or --config with a destination)")
             return 2
         }
         return serve(options)?
     }
     if options.command == "backup" {
-        if options.sources.is_empty() || options.destination.is_empty() {
+        if options.destination.is_empty() || (options.sources.is_empty() && !options.no_backup) {
             std.sys.Stdio.eprintln("error: backup needs DEST --source SRC")
             return 2
         }
-        let backup_exit_code = backup(options.sources, options.global_filter_rules, options.destination, set_name_or_default(options), options.comment, BackupFlags {
+        if !options.userid.is_empty() {
+            std.sys.Stdio.eprintln("error: --userid does not apply to backup (local backups live at the top level; a server assigns the userid from the access key)")
+            return 2
+        }
+        if options.clean_before_backup {
+            // Node cleans before backing up, preview-only because
+            // it calls clean() with no yes; honour --yes here so
+            // the flag can actually clean, preview otherwise.
+            let clean_exit_code = clean_store(options)?
+            if clean_exit_code != 0 {
+                return clean_exit_code
+            }
+        }
+        if options.no_backup {
+            // Node: no backup runs; --verify/--compare then check
+            // the current (or --when) instance already there.
+            if !options.verify_after_backup {
+                if options.clean_before_backup {
+                    return 0
+                }
+                std.sys.Stdio.eprintln("error: --no-backup needs --verify, --compare or --clean, or there is nothing to do")
+                return 2
+            }
+            options.set_name = .Some(set_name_or_default(options))
+            options.userid_given = true
+            if options.when.is_none() {
+                options.when = .Some("current")
+            }
+            return verify(options)?
+        }
+        let backup_exit_code = backup(options.sources, options.global_filter_rules, options.global_subdirs, options.destination, set_name_or_default(options), options.comment, BackupFlags {
             deep_scan: options.deep_scan,
             verbose: options.verbose,
             terse: options.terse,
@@ -325,6 +555,7 @@ pub fn run(arguments: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, Ownersh
         // comparing against the originals under --compare.
         options.set_name = .Some(set_name_or_default(options))
         options.when = .Some("current")
+        options.userid_given = true
         return verify(options)?
     }
     if options.command == "restore" {
@@ -498,4 +729,54 @@ test "parse args compare and verify" {
     let .Some(with) = parse_args(["verify", "/dest", "--compare-with", "/restored"]) else { assert false }
     assert with.compare
     assert with.compare_with == "/restored"
+}
+
+test "parse args aliases and gaps" {
+    let .Some(aliased) = parse_args(["list", "/dest", "--setname", "alpha", "--current", "--sources", "--since", "2024-08-01", "--userid", "alice"]) else { assert false }
+    assert aliased.set_name is .Some("alpha")
+    assert aliased.when is .Some("current")
+    assert aliased.list_sources
+    assert aliased.since == "2024-08-01"
+    assert aliased.userid == "alice"
+    let .Some(instance) = parse_args(["restore", "/dest", "--instance", "20240815T120000000Z"]) else { assert false }
+    assert instance.when is .Some("20240815T120000000Z")
+    let .Some(compare) = parse_args(["backup", "/dest", "--source", "/src", "--verify-and-compare", "--clean", "--no-backup"]) else { assert false }
+    assert compare.compare
+    assert compare.verify_after_backup
+    assert compare.clean_before_backup
+    assert compare.no_backup
+    let .Some(server) = parse_args(["server", "--config", "server.json", "--cert", "certs/ddb-"]) else { assert false }
+    assert server.config_path == "server.json"
+    assert server.cert_prefix == "certs/ddb-"
+    assert server.https is .Some(true)
+    let .Some(plain) = parse_args(["server", "/dest", "--http"]) else { assert false }
+    assert plain.https is .Some(false)
+    let .Some(older) = parse_args(["clean", "/dest", "--older-than", "30d"]) else { assert false }
+    assert older.older_than == "30d"
+}
+
+test "parse args subdirs" {
+    let .Some(options) = parse_args(["backup", "/dest", "--subdir", "shared", "--source", "/a", "--subdir", "src", "--source", "/b"]) else { assert false }
+    assert options.global_subdirs.len() == 1
+    assert options.global_subdirs[0] == "shared"
+    assert options.sources[0].subdirs.len() == 1
+    assert options.sources[0].subdirs[0] == "src"
+    assert options.sources[1].subdirs.is_empty()
+    let effective = effective_subdirs(options.global_subdirs, options.sources[0].subdirs)
+    assert effective.len() == 2
+    assert effective[0] == "shared"
+    assert effective[1] == "src"
+    assert subdir_is_safe("src/lib")
+    assert !subdir_is_safe("../outside")
+    assert !subdir_is_safe("/absolute")
+    assert !subdir_is_safe("")
+}
+
+test "since date padding" {
+    assert since_to_iso("2024-08-01") is .Some("2024-08-01T00:00:00.000Z")
+    assert since_to_iso("2024") is .Some("2024-01-01T00:00:00.000Z")
+    assert since_to_iso("2024-08-01T12:30:00.000Z") is .Some("2024-08-01T12:30:00.000Z")
+    assert since_to_iso("not-a-date").is_none()
+    assert since_to_iso("2024-13-01").is_none()
+    assert since_to_iso("").is_none()
 }
