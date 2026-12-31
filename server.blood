@@ -541,7 +541,6 @@ priv fn server_command_options(destination: str, yes: bool) -> Options {
         verify_after_backup: false,
         compare: false,
         compare_with: "",
-        fast: false,
         access_key: "",
         require_v2: false,
         port: 4444,

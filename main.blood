@@ -3,7 +3,7 @@ namespace ddb_blood
 pub fn usage() -> str {
     """
 ddb (Blood rewrite, hash-v5)
-  ddb backup  DEST --source SRC [--source SRC]... [--set-name NAME] [--exclude PATTERN] [--include PATTERN]... [--comment TEXT] [--verify] [--compare] [--fast] [--deep-scan] [--check-hash] [--verbose] [--terse]
+  ddb backup  DEST --source SRC [--source SRC]... [--set-name NAME] [--exclude PATTERN] [--include PATTERN]... [--comment TEXT] [--verify] [--compare] [--deep-scan] [--check-hash] [--verbose] [--terse]
                --exclude/--include after a --source apply to that source only;
                before any --source they apply to every source
   ddb restore DEST [--output DIR] [--force] [--set-name NAME] [--when current|STAMP] [--exclude PATTERN] [--include PATTERN]... [--verbose]
@@ -71,14 +71,12 @@ pub struct Options {
     // --compare implies it and also compares each file against
     // its original (verify command too); --compare-with DIR
     // compares against that folder instead of the SOURCE roots
-    // and implies --compare. --fast is accepted for Node
-    // compatibility; hash-v5 blobs are content-addressed and
-    // Blood checks an existing blob before trusting it either
-    // way, so it changes nothing here.
+    // and implies --compare. Node's --fast is deliberately not
+    // accepted: it is not needed for hash-v5, and an unknown
+    // flag refusing loudly beats a no-op flag.
     pub verify_after_backup: bool
     pub compare: bool
     pub compare_with: str
-    pub fast: bool
     pub access_key: str
     pub require_v2: bool
     // Server: listen port and bind address.
@@ -118,7 +116,6 @@ pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
         verify_after_backup: false,
         compare: false,
         compare_with: "",
-        fast: false,
         access_key: "",
         require_v2: false,
         port: 4444,
@@ -173,11 +170,6 @@ pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
         if argument == "--compare" {
             options.compare = true
             options.verify_after_backup = true
-            argument_index += 1
-            continue
-        }
-        if argument == "--fast" {
-            options.fast = true
             argument_index += 1
             continue
         }
@@ -499,10 +491,10 @@ test "parse args compare and verify" {
     let .Some(compare) = parse_args(["backup", "/dest", "--source", "/src", "--compare"]) else { assert false }
     assert compare.compare
     assert compare.verify_after_backup
-    let .Some(verify) = parse_args(["backup", "/dest", "--source", "/src", "--verify", "--fast"]) else { assert false }
+    let .Some(verify) = parse_args(["backup", "/dest", "--source", "/src", "--verify"]) else { assert false }
     assert verify.verify_after_backup
     assert !verify.compare
-    assert verify.fast
+    assert parse_args(["backup", "/dest", "--source", "/src", "--fast"]).is_none()
     let .Some(with) = parse_args(["verify", "/dest", "--compare-with", "/restored"]) else { assert false }
     assert with.compare
     assert with.compare_with == "/restored"

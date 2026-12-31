@@ -603,12 +603,12 @@ def case_verify_compare(context, impl):
              completed.stderr))
 
 
-def case_backup_verify_and_fast(context, impl):
+def case_backup_verify(context, impl):
     case_dir = context.fresh_dir("backup-verify-" + impl.name)
     source = make_basic_source(case_dir / "source")
     destination = case_dir / "destination"
     completed = impl.backup(destination, source,
-                            extra=["--verify", "--fast"])
+                            extra=["--verify"])
     check("Verified" in completed.stdout + completed.stderr,
           "backup --verify (%s) output:\n%s\n%s"
           % (impl.name, completed.stdout, completed.stderr))
@@ -2313,7 +2313,7 @@ CASES = [
     ("multiple sources", "single", case_multiple_sources),
     ("backup comment", "single", case_backup_comment),
     ("verify compare", "single", case_verify_compare),
-    ("backup verify and fast", "single", case_backup_verify_and_fast),
+    ("backup verify", "single", case_backup_verify),
     ("cross multiple sources", "cross", case_cross_multiple_sources),
     ("cross backup comment", "cross", case_cross_backup_comment),
     ("glob anchoring gitignore-style", "single",

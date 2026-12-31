@@ -57,10 +57,10 @@ copy, say) and implies `--compare`. A changed original reports
 CHANGED, a missing one DELETED, both non-zero exit, in Node's
 wording. `--compare` needs a named instance and a local
 destination: Node silently ignores it in a whole-store fsck
-and remotely, this refuses loudly instead. `--fast` is
-accepted for Node compatibility and changes nothing: hash-v5
-blobs are content-addressed and an existing blob is checked
-before it is trusted either way.
+and remotely, this refuses loudly instead. Node's `--fast`
+is deliberately dropped, not accepted: hash-v5 blobs are
+content-addressed and an existing blob is checked before it
+is trusted either way, so the flag would change nothing.
 
 Options: `--set-name NAME`, `--when current|STAMP`
 (restore/verify/list/cat/rm), `--exclude PATTERN` /
