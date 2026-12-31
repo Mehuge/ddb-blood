@@ -45,41 +45,40 @@ acts on when the flags are omitted differs by command — see
 verify and rm below; backup, restore and cat default to set
 `default`, instance `current`, and list defaults to every set.
 
-Include/exclude patterns follow Node ddb's `filter.js`: rules are
-evaluated in order, the last matching rule wins, and anything
-unmatched is included. Exclude and include work the same way, and
-every pattern is anchored at the source root. (Node ddb's manual says a
-bare name matches at any depth; ruled on 2026-12-27 that the
-manual is wrong and the code is right.)
+Include/exclude patterns follow Node ddb's `filter.js` with
+gitignore-style anchoring (ruled 2026-12-31; both implementations
+agree): rules are evaluated in order, the last matching rule wins,
+and anything unmatched is included. Exclude and include work the
+same way. A pattern with no slash in it matches at any depth, root
+included; a trailing slash does not count, it just means "folders
+only". A pattern with a slash anywhere else, or a leading `/` or
+`./`, is anchored at the source root.
 
 | Pattern | Matches |
 |---|---|
-| `node_modules` | That file or folder in the root only, plus its contents |
-| `**/node_modules` | That file or folder at any depth, plus its contents |
-| `*.log` | `.log` files in the root of the source only |
-| `**/*.log` | `.log` files at any depth |
-| `dist/` | Contents of the root `dist` folder (`dist` itself is kept) |
-| `**/dist/` | Contents of a `dist` folder at any depth |
+| `node_modules` | That file or folder at any depth, plus its contents |
+| `**/node_modules` | The same, spelled out |
+| `*.log` | `.log` files at any depth |
+| `dist/` | Contents of any `dist` folder (`dist` itself is kept) |
+| `src/*.log` | `.log` files directly in root `src/` only |
+| `/dist` | Root `dist` only, plus its contents |
 | `src/**` | Everything under `src/` (`src` itself is kept) |
 | `**` | Everything |
 
 `*` matches within one path component; `**` as a whole component
 matches across components. A pattern matching a folder matches
-everything under it. So `--exclude .git` excludes only a root `.git`;
-any depth is `--exclude '**/.git'` (quote it so the shell does not
-expand it; `**\.git` also works). Likewise
-`--exclude '**/*.log' --include keep.log` drops logs everywhere
-except `keep.log`.
+everything under it. Matching is by whole component, so
+`--exclude .git` excludes nested repository folders as well as the
+root one, but never `.gitignore`; likewise `--exclude '*.log'
+--include keep.log` drops logs everywhere except any `keep.log`
+(quote patterns so the shell does not expand them; `**\.git` also
+works). Only `*` is a wildcard: `?`, `[ ]`, `+` are literal, and
+`**` inside a component (`a**b`) behaves like `*`.
 
 Like Node ddb, an excluded folder is pruned, so a later `--include`
 beneath it is never seen — unless `--deep-scan` is given, which scans
 excluded folders for subfolders a later rule re-includes (files
 sitting directly in an excluded folder are not rescued, as in Node ddb).
-Deviations from Node ddb's `filter.js`: it builds a regex, so `?`, `[ ]`,
-`+` act as regex syntax there; here they are literal, and `**` inside
-a component (`a**b`) behaves like `*`. Matching is by whole component
-where Node ddb's prefix regex is not: Node ddb's `.git` also matches a root
-`.gitignore`, and `*.log` also matches `a.log.txt`; here neither does.
 
 `--verbose` lists every directory and file backed up on stdout, with
 Node ddb's two-character indicator and the full path:

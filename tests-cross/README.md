@@ -45,8 +45,8 @@ known not to do yet, counted separately from real failures.
 Per implementation: basic backup/verify/restore (empty file/dir,
 nested dirs, spaces and unicode in names), large files (3 MB random +
 ~4 MB compressible), dedup and second-backup-stores-nothing,
-excludes/includes (`**/*.log`, include override, bare name root-only
-vs `**/name` any depth), verbose `a+`/`a=`/`u+`/`--` indicators, incremental reuse and
+excludes/includes (`**/*.log`, include override, gitignore-style
+anchoring: bare names any depth, slash patterns root-anchored), verbose `a+`/`a=`/`u+`/`--` indicators, incremental reuse and
 `--check-hash` (`--`/`c=`/`u=`/`u+`), restore mode/mtime (files and
 directories), restore skip-unchanged/heal-changed, restore
 `--force` over the source (and refusal without it), restore
@@ -74,10 +74,11 @@ merged result).
 Encoded in `KNOWN_DIVERGENCES` in the script; a pass there prints
 XPASS as a prompt to remove the entry.
 
-Resolved 2026-12-27: bare `--exclude .git` is root-only in both
-implementations and any-depth is `--exclude **/.git` — the manual
-was ruled wrong and `filter.js` right, so Blood was changed to
-match Node and the former XFAIL removed.
+Resolved 2026-12-31: glob anchoring is gitignore-style in both
+implementations — a pattern with no slash (trailing slash does not
+count) matches at any depth, a pattern with a slash elsewhere is
+root-anchored, matching is by whole component. This supersedes the
+2026-12-27 root-only ruling.
 - **Node, self-heal missing blob:** the unchanged-file shortcut
   trusts the previous index and never checks the blob exists, so a
   deleted blob is not rewritten on rerun. Blood reuses the hash

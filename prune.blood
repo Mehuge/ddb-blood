@@ -580,7 +580,7 @@ test "rm pattern matching" {
     assert !entry_matches_pattern("sub", rm_test_entry("F", "subtle.txt", 7))
     // Globs work as in include/exclude.
     assert entry_matches_pattern("**/*.log", rm_test_entry("F", "a/b/c.log", 7))
-    assert !entry_matches_pattern("*.log", rm_test_entry("F", "a/c.log", 7))
+    assert entry_matches_pattern("*.log", rm_test_entry("F", "a/c.log", 7))
     assert entry_matches_pattern("sub/**", rm_test_entry("F", "sub/x.txt", 7))
     assert !entry_matches_pattern("sub/**", rm_test_entry("D", "sub", 0))
     // The root entry is never removed, even by **.

@@ -434,40 +434,73 @@ def case_excludes_and_include_override(context, impl):
           % (impl.name, sorted(restored_files)))
 
 
-def case_exclude_bare_name_root_only(context, impl):
-    """Ruled 2026-12-27: Node ddb code is right, manual is wrong.
-    Bare --exclude .git is root-only for both implementations;
-    any-depth is --exclude **/.git."""
-    case_dir = context.fresh_dir("exclude-nested-" + impl.name)
+def case_glob_anchoring(context, impl):
+    """Gitignore-style anchoring, ruled 2026-12-31, both
+    implementations identical: a pattern with no slash (trailing
+    slash does not count) matches at any depth; a pattern with a
+    slash elsewhere is root-anchored; whole-component matching."""
+    case_dir = context.fresh_dir("glob-anchoring-" + impl.name)
     source = case_dir / "source"
     write_file(source / ".git" / "config", "root git\n")
     write_file(source / "repo" / ".git" / "config", "nested git\n")
     write_file(source / "repo" / "code.txt", "code\n")
+    write_file(source / ".gitignore", "ignore\n")
+    write_file(source / "repo" / ".gitignore", "nested ignore\n")
+    write_file(source / "app.log", "root log\n")
+    write_file(source / "sub" / "app.log", "nested log\n")
+    write_file(source / "sub" / "keep.log", "rescued\n")
+    write_file(source / "app.log.txt", "not a log\n")
+    write_file(source / "dist" / "bundle.js", "root dist\n")
+    write_file(source / "a" / "dist" / "bundle.js", "nested dist\n")
+    write_file(source / "src" / "x.log", "src log\n")
+    write_file(source / "a" / "src" / "x.log", "nested src log\n")
+    write_file(source / "node_modules" / "pkg.js", "root modules\n")
+    write_file(source / "a" / "node_modules" / "pkg.js", "nested modules\n")
 
-    bare_destination = case_dir / "bare-destination"
-    impl.backup(bare_destination, source, extra=["--exclude", ".git"])
-    bare_paths = [entry["path"] for entry in read_index_entries(bare_destination)
-                  if entry["kind"] == "F"]
-    check("repo/code.txt" in bare_paths,
-          "repo/code.txt missing from index (%s): %s" % (impl.name, bare_paths))
-    check(".git/config" not in bare_paths,
-          "root .git was backed up despite --exclude .git (%s): %s"
-          % (impl.name, bare_paths))
-    check("repo/.git/config" in bare_paths,
-          "nested .git missing: bare .git should be root-only (%s): %s"
-          % (impl.name, bare_paths))
+    def backed_up_files(label, extra):
+        destination = case_dir / label
+        impl.backup(destination, source, extra=extra)
+        return sorted(entry["path"]
+                      for entry in read_index_entries(destination)
+                      if entry["kind"] == "F")
 
-    any_depth_destination = case_dir / "any-depth-destination"
-    impl.backup(any_depth_destination, source, extra=["--exclude", "**/.git"])
-    any_depth_paths = [entry["path"]
-                       for entry in read_index_entries(any_depth_destination)
-                       if entry["kind"] == "F"]
-    check("repo/code.txt" in any_depth_paths,
-          "repo/code.txt missing from index (%s): %s"
-          % (impl.name, any_depth_paths))
-    check(not any(".git" in path for path in any_depth_paths),
-          "**/.git failed to exclude a .git (%s): %s"
-          % (impl.name, any_depth_paths))
+    # Bare .git excludes at any depth; .gitignore survives.
+    paths = backed_up_files("bare-git", ["--exclude", ".git"])
+    check("repo/code.txt" in paths and ".gitignore" in paths
+          and "repo/.gitignore" in paths,
+          "bare .git (%s) kept wrong files: %s" % (impl.name, paths))
+    check(not any("/.git/" in path or path.startswith(".git/")
+                  for path in paths),
+          "bare .git (%s) left a .git behind: %s" % (impl.name, paths))
+
+    # Bare *.log any depth, include rescue any depth, app.log.txt kept.
+    paths = backed_up_files("bare-log", ["--exclude", "*.log",
+                                         "--include", "keep.log"])
+    check("sub/keep.log" in paths and "app.log.txt" in paths,
+          "*.log + keep.log (%s) kept wrong files: %s"
+          % (impl.name, paths))
+    check("app.log" not in paths and "sub/app.log" not in paths
+          and "src/x.log" not in paths,
+          "*.log (%s) left a log behind: %s" % (impl.name, paths))
+
+    # Trailing slash: dist/ empties every dist folder, any depth.
+    paths = backed_up_files("dist-slash", ["--exclude", "dist/"])
+    check("dist/bundle.js" not in paths
+          and "a/dist/bundle.js" not in paths
+          and "repo/code.txt" in paths,
+          "dist/ (%s) wrong files: %s" % (impl.name, paths))
+
+    # Slash pattern anchored: src/*.log is root src only.
+    paths = backed_up_files("anchored", ["--exclude", "src/*.log"])
+    check("src/x.log" not in paths and "a/src/x.log" in paths,
+          "src/*.log (%s) wrong files: %s" % (impl.name, paths))
+
+    # Bare node_modules any depth.
+    paths = backed_up_files("bare-modules",
+                            ["--exclude", "node_modules"])
+    check(not any("node_modules" in path for path in paths),
+          "bare node_modules (%s) left modules: %s"
+          % (impl.name, paths))
 
 
 def case_verbose_indicators(context, impl):
@@ -2000,8 +2033,8 @@ CASES = [
     ("dedup + second backup stores nothing", "single",
      case_dedup_and_second_backup_stores_nothing),
     ("excludes + include override", "single", case_excludes_and_include_override),
-    ("exclude bare name root only, **/name any depth", "single",
-     case_exclude_bare_name_root_only),
+    ("glob anchoring gitignore-style", "single",
+     case_glob_anchoring),
     ("verbose indicators", "single", case_verbose_indicators),
     ("incremental reuse + check-hash", "single",
      case_incremental_reuse_and_check_hash),
