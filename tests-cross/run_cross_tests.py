@@ -1750,13 +1750,20 @@ def case_remote_v1_blood_client_node_server(context, impls):
         check(restored.returncode == 0,
               "v1 restore failed:\n%s\n%s" % (restored.stdout, restored.stderr))
         check_trees_match(source, output, "v1 restore")
-        for command, extra in (("cat", ["notes.txt"]), ("rm", ["notes.txt"]),
-                               ("clean", [])):
+        for command, extra in (("cat", ["notes.txt"]), ("rm", ["notes.txt"])):
             refused = blood.run([command, server.url, "--set-name", "test"]
                                 + extra + key)
             check(refused.returncode != 0,
                   "v1 %s should refuse cleanly, exited 0:\n%s"
                   % (command, refused.stdout))
+        preview = blood.run(["clean", server.url] + key)
+        check(preview.returncode == 0 and "Dry run" in preview.stdout,
+              "v1 clean preview failed:\n%s\n%s"
+              % (preview.stdout, preview.stderr))
+        cleaned = blood.run(["clean", server.url, "--yes"] + key)
+        check(cleaned.returncode == 0 and "Cleaned" in cleaned.stdout,
+              "v1 clean --yes failed:\n%s\n%s"
+              % (cleaned.stdout, cleaned.stderr))
         required = blood.run(["list", server.url, "--require-v2"] + key)
         check(required.returncode != 0,
               "--require-v2 against a Node server should fail")
@@ -1773,6 +1780,95 @@ def case_remote_v1_blood_client_node_server(context, impls):
     check(local.returncode == 0 and "CORRUPT" not in local.stdout,
           "local Node verify of the remotely-written store failed:\n%s\n%s"
           % (local.stdout, local.stderr))
+
+
+
+def case_remote_node_client_node_server(context, impls):
+    """Node client against a Node server: backup, cat in order,
+    rm/clean preview then --yes, no unauthenticated /dump, corrupt
+    upload refused, and a server with no auth.json refuses to
+    start (fail-closed)."""
+    import urllib.error
+    import urllib.request
+    node = impls["node"]
+    root = context.fresh_dir("remote-node")
+    source = make_basic_source(root / "source")
+    destination = root / "destination"
+    server = RunningServer(node, destination)
+    try:
+        key = ["--access-key", server.access_key]
+        backed_up = node.run(["backup", server.url, "--source", source,
+                              "--set-name", "test"] + key)
+        check(backed_up.returncode == 0,
+              "node remote backup failed:\n%s\n%s"
+              % (backed_up.stdout, backed_up.stderr))
+        catted = node.run_bytes(["cat", server.url, "--set-name", "test",
+                                 "notes.txt", "sub/nested.txt"] + key)
+        expected = (source / "notes.txt").read_bytes() \
+            + (source / "sub" / "nested.txt").read_bytes()
+        check(catted.returncode == 0 and catted.stdout == expected,
+              "node remote cat failed exit %d, %d bytes, stderr %r"
+              % (catted.returncode, len(catted.stdout), catted.stderr))
+        preview = node.run(["rm", server.url, "--set-name", "test",
+                            "notes.txt"] + key)
+        check(preview.returncode == 0 and "WOULD REMOVE" in preview.stdout,
+              "node remote rm preview failed:\n%s\n%s"
+              % (preview.stdout, preview.stderr))
+        removed = node.run(["rm", server.url, "--set-name", "test",
+                            "--yes", "notes.txt"] + key)
+        check(removed.returncode == 0,
+              "node remote rm --yes failed:\n%s\n%s"
+              % (removed.stdout, removed.stderr))
+        clean_preview = node.run(["clean", server.url] + key)
+        check(clean_preview.returncode == 0
+              and "WOULD REMOVE" in clean_preview.stdout,
+              "node remote clean preview failed:\n%s\n%s"
+              % (clean_preview.stdout, clean_preview.stderr))
+        cleaned = node.run(["clean", server.url, "--yes"] + key)
+        check(cleaned.returncode == 0 and "Cleaned 1" in cleaned.stdout,
+              "node remote clean --yes failed:\n%s\n%s"
+              % (cleaned.stdout, cleaned.stderr))
+        # No unauthenticated /dump.
+        try:
+            urllib.request.urlopen(server.url + "dump", timeout=5)
+            check(False, "unauthenticated /dump should be refused")
+        except urllib.error.HTTPError as error:
+            check(error.code == 403, "/dump status %d" % error.code)
+        # A corrupt upload is refused and leaves no blob behind.
+        login = urllib.request.urlopen(urllib.request.Request(
+            server.url + "auth/login",
+            data=server.access_key.encode(), method="POST"), timeout=5)
+        token = login.msg
+        content = b"upload me properly\n"
+        digest = hashlib.sha256(content).hexdigest()
+        headers = {"Authorization": "token " + token}
+        try:
+            urllib.request.urlopen(urllib.request.Request(
+                server.url + "fs/put/%s/%d" % (digest, len(content)),
+                data=gzip.compress(b"different content\n"),
+                headers=headers, method="POST"), timeout=5)
+            check(False, "corrupt upload should be refused")
+        except urllib.error.HTTPError as error:
+            check(error.code != 200, "corrupt upload status %d" % error.code)
+        try:
+            urllib.request.urlopen(urllib.request.Request(
+                server.url + "fs/has/%s.0.%d" % (digest, len(content)),
+                headers=headers), timeout=5)
+            check(False, "refused upload left a blob behind")
+        except urllib.error.HTTPError as error:
+            check(error.code == 404, "has after refused upload %d" % error.code)
+    finally:
+        server.stop()
+    # Fail-closed: no auth.json, no server.
+    bare = root / "bare-destination"
+    bare.mkdir(parents=True, exist_ok=True)
+    refused = subprocess.run(
+        node.command + ["server", str(bare), "--port", str(free_port()),
+                        "--bind", "127.0.0.1", "--http"],
+        capture_output=True, text=True, timeout=30)
+    check(refused.returncode != 0 and "auth.json" in refused.stderr,
+          "server without auth.json should refuse to start:\n%s\n%s"
+          % (refused.stdout, refused.stderr))
 
 
 def case_remote_v2_blood_client_blood_server(context, impls):
@@ -2090,6 +2186,8 @@ CASES = [
     ("merge destinations by copying", "pair", case_merge_destinations),
     ("remote v1 blood client node server", "remote",
      case_remote_v1_blood_client_node_server),
+    ("remote node client node server", "remote",
+     case_remote_node_client_node_server),
     ("remote v2 blood client blood server", "remote",
      case_remote_v2_blood_client_blood_server),
     ("remote https blood and node servers", "remote",
@@ -2100,69 +2198,11 @@ CASES = [
 # expected behaviour. A failure there is reported as XFAIL (expected),
 # and a pass as XPASS so the divergence notice can be removed.
 KNOWN_DIVERGENCES = {
-    ("restore directory mode and mtime", "node"):
-        "Node sets directory mode only when creating the directory "
-        "(mkdir mode|0o100, subject to umask) and never restores "
-        "directory mtimes. Blood applies directory mode and mtime "
-        "after the children, deepest first",
-    ("rerun self-heals missing blob", "node"):
-        "Node's unchanged-file shortcut trusts the previous index and "
-        "never checks the blob exists, so a deleted blob is not "
-        "rewritten on rerun. Blood reuses the hash too, but stats "
-        "that the blob exists and rewrites it if missing",
-    ("rerun self-heals truncated blob", "node"):
-        "even under --check-hash Node trusts its previous index: the "
-        "hash is in the last backup, so the corrupt-but-present blob "
-        "is never rewritten. Blood checks the existing blob under "
-        "--check-hash, rewrites it, and heals",
-    ("cat files", "node"):
-        "Node's cat starts every file's pipe concurrently "
-        "(args.forEach without awaiting), so multiple paths come "
-        "out in no guaranteed order, interleaved or swapped. Blood "
-        "streams them in argument order",
-    ("list --when current all sets", "node"):
-        "Node's listWhen returns after the first set with a matching "
-        "instance, so list --when current shows one set only. Blood "
-        "lists every set's matching instance, the same rule verify "
-        "--when alone follows",
-    ("verify --when current all sets", "node"):
-        "Node's verify branches on setname alone and silently "
-        "ignores --when without it, fscking the whole store. Blood "
-        "verifies every set's instance at that when, and errors "
-        "when no set has one",
-    ("cat blob with appended garbage", "node"):
-        "Node's cat crashes on a blob with garbage appended after "
-        "its gzip data (ReferenceError in lib/fs.js, no output), "
-        "instead of reporting CORRUPT. Blood streams the content, "
-        "reports CORRUPT, and exits non-zero",
-    ("identical file heals appended-garbage blob", "node"):
-        "Node trusts that a blob file exists under a hash and never "
-        "checks its content when storing, so backing up a new file "
-        "with identical content does not rewrite a corrupt blob "
-        "(backed up 0 files, blob stays damaged). Blood checks the "
-        "existing blob when storing and rewrites it if damaged",
-    ("clean dry-run deletes nothing", "node"):
-        "Node's clean drops its options (cmd-clean passes them to "
-        "BackupTarget.clean(), which takes none), so --dry-run is "
-        "silently ignored and orphans are deleted immediately, "
-        "stray non-blob files included (its keyFromFile invents a "
-        "key for any file name). Blood previews by default, "
-        "deletes only under --yes, and reports non-blob files "
-        "without touching them",
-    ("clean refuses corrupt index", "node"):
-        "Node's clean ignores a garbage index line and deletes "
-        "orphans against a reference set it could not fully read. "
-        "Blood fails the index read and refuses to clean at all",
-    ("rm --when current edits newest instance", "node"):
-        "Node's rm --when current rewrites only the .current log, "
-        "leaving every timestamped instance (including the newest, "
-        "which current copies) still holding the entry. Blood "
-        "edits the newest timestamped instance and refreshes "
-        "current from it",
-    ("abort then rerun", "node"):
-        "same truncated-blob flaw as above, but timing-dependent: "
-        "only when the kill lands mid-blob-write. XPASS means the "
-        "kill landed somewhere harmless this run",
+    # Empty since 2026-12-31: Node ddb adopted Blood's semantics
+    # for self-healing, cat order/corruption, directory restore,
+    # list/verify --when scope, clean/rm preview defaults and
+    # corrupt-index refusal, so every case now asserts the same
+    # behaviour for both implementations.
 }
 
 

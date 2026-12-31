@@ -320,7 +320,7 @@ priv fn connect_remote_v1(options: Options, move destination: RemoteDestination,
         }
         return .None
     }
-    std.sys.Stdio.eprintln("warning: ${destination.display} did not accept a v2 login; falling back to the Node ddb (v1) protocol with its limits (no remote cat/rm, clean deletes immediately, uploads not hash-checked by the server)")
+    std.sys.Stdio.eprintln("warning: ${destination.display} did not accept a v2 login; falling back to the Node ddb (v1) protocol (this client has no remote cat/rm over v1; clean previews by default)")
     let session = RemoteSession { destination: destination.clone(), protocol: 1, token: "", tls_roots: move tls_roots }
     if options.access_key.is_empty() {
         return .Some(session)
@@ -399,9 +399,11 @@ priv fn remote_command_v1(options: Options, session: RemoteSession) -> u8 needs 
         return remote_clean_v1(options, session)?
     }
     if options.command == "cat" || options.command == "rm" {
-        // Node's server has no cat/rm endpoints and its client
-        // crashes after login trying; refuse cleanly instead.
-        std.sys.Stdio.eprintln("error: ${options.command} is not supported by a Node ddb (v1) server; it needs a Blood (v2) server or a local destination")
+        // Current Node servers have cat/rm endpoints, but this
+        // client does not speak them over v1 yet; refuse cleanly
+        // rather than half-do it. Node's own client, a Blood (v2)
+        // server, or a local destination all work.
+        std.sys.Stdio.eprintln("error: ${options.command} over the Node ddb (v1) protocol is not supported by this client; use the Node client, a Blood (v2) server, or a local destination")
         return 1
     }
     std.sys.Stdio.eprintln(usage())
@@ -918,19 +920,28 @@ priv fn remote_verify_v1(options: Options, session: RemoteSession) -> u8 needs {
 }
 
 priv fn remote_clean_v1(options: Options, session: RemoteSession) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, tls.Error, std.os.Errno } {
-    // Node's remote clean deletes immediately, whole store, no
-    // preview possible. Only --yes may trigger it; a preview
-    // request is refused rather than faked.
-    if !options.yes {
-        std.sys.Stdio.eprintln("error: clean against a Node ddb (v1) server deletes immediately with no preview; re-run with --yes if that is really what you want")
+    // Current Node servers preview clean by default and delete
+    // only on an explicit yes, via POST /clean. An old Node server
+    // has no such endpoint and answers 400, so a preview can never
+    // turn into a deletion against one.
+    if options.yes && options.dry_run {
+        std.sys.Stdio.eprintln("error: --yes and --dry-run contradict each other")
+        return 2
+    }
+    let body = "{\"dryRun\":true}"
+    if options.yes {
+        body = "{\"yes\":true}"
+    }
+    let reply = remote_request(session, "POST", "/clean", .Some(body))?
+    let .Some(clean_reply) = reply else {
+        std.sys.Stdio.eprintln("error: cannot reach ${session.destination.display}")
         return 1
     }
-    let reply = remote_request(session, "GET", "/fs/clean", .None)?
-    if !reply_ok(reply) {
-        std.sys.Stdio.eprintln("error: remote clean failed")
+    std.sys.Stdio.write_out(clean_reply.body)?
+    if clean_reply.status != 200 {
+        std.sys.Stdio.eprintln("error: remote clean failed (${clean_reply.status}); an old Node server without POST /clean cannot preview, upgrade it or clean locally")
         return 1
     }
-    std.sys.Stdio.write_out("Remote clean complete (v1 server deleted orphaned blobs immediately).\n")?
     0
 }
 

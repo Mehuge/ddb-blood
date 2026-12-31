@@ -3,13 +3,9 @@ namespace ddb_blood
 // The destructive commands: clean (delete blobs no index
 // references) and rm (remove entries from indexes). Both preview
 // by default and only delete under --yes; --dry-run is accepted
-// as an explicit spelling of the preview, for scripts written
-// against Node ddb. That default is the deliberate difference
-// from Node ddb, whose clean deletes immediately -- and silently
-// ignores --dry-run, because cmd-clean passes the options to
-// BackupTarget.clean(), which drops them, and local clean()
-// takes no arguments at all (verified 2026-12-30: Node
-// `clean DEST --dry-run` removed the orphan and a stray file).
+// as an explicit spelling of the preview, for scripts. Node ddb
+// adopted the same preview default on 2026-12-31; before that its
+// clean deleted immediately and silently ignored --dry-run.
 // rm only edits indexes; blobs it orphan are clean's to delete,
 // so the two steps can be previewed separately. There is no
 // per-entry prompt mode: the preview is the check, --yes is the

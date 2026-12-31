@@ -181,11 +181,9 @@ only destructive operations in the tool, and both **preview by
 default**: they print `WOULD REMOVE ...` lines and a dry-run
 summary, and delete only under `--yes` (`--dry-run` spells the
 preview explicitly, for scripts; `--yes --dry-run` together is
-an error). That default is a deliberate difference from Node
-ddb, whose `clean` deletes immediately — and silently ignores
-`--dry-run`, because the options are dropped between cmd-clean
-and the local clean implementation (verified 2026-12-30: Node
-`clean DEST --dry-run` removed the orphan). There is no
+an error). Node ddb originally deleted immediately and silently
+ignored `--dry-run`; it adopted the same preview default on
+2026-12-31. There is no
 per-entry prompt mode; the preview is the check and `--yes` is
 the commitment. Both refuse while a `running` index exists,
 rather than pruning against an incomplete reference set or
@@ -194,13 +192,11 @@ racing a backup.
 `clean` takes its reference set from every timestamped index
 (`current` is a copy of the newest instance, so it adds
 nothing). A corrupt index refuses the whole clean — guessing at
-references is how live blobs get deleted; Node ddb ignores a
-garbage index line and cleans anyway. Only well-formed orphan
+references is how live blobs get deleted. Only well-formed orphan
 blobs are deleted, with their now-empty `aa/bb` directories
 pruned; files under `files.db` that are not well-formed blob
 paths (leftover temp files, strays) are reported `KEEP ...`
-and left alone, where Node ddb invents a key for any file name
-and deletes them as orphans. Deleting prints Node ddb's
+and left alone. Deleting prints Node ddb's
 `REMOVE <hash>.0.<size>` lines and `Cleaned N orphaned hashes`.
 
 `rm` patterns are the include/exclude language: an exact path
@@ -214,17 +210,14 @@ instance at that stamp, `--when current` the newest instance of
 each set, and `--when all` is Node ddb's spelling of no
 `--when`. `current` itself is never edited directly — it is
 refreshed from the newest instance after a rewrite that touched
-it (Node ddb's `rm --when current` edits only the `.current`
-log, leaving the timestamped instance it copies untouched).
+it.
 Everything is planned before anything is written: a corrupt
 index, or a pattern matching nothing in any selected instance
 (a likely typo), refuses the whole rm with exit 1. Rewritten
 indexes go to a temporary file renamed over the original, so
-there is no window with no index (Node ddb moves the original
-to `.old` first, leaving exactly that window); the original
+there is no window with no index; the original
 mode is preserved, stats are recalculated from the surviving
-entries (files, bytes and folders; Node ddb leaves folders
-stale), and an index emptied by rm is kept with zero counts
+entries (files, bytes and folders), and an index emptied by rm is kept with zero counts
 rather than deleting the instance. `rm` edits indexes only —
 blobs it orphans are left for `clean`, so the two steps preview
 separately.
@@ -233,9 +226,7 @@ Index file mtimes are the timestamp in their file name, exactly:
 backup sets the stamped index and `current` to the instance
 stamp, and an rm rewrite (and the `current` refresh) restores
 the same mtime instead of drifting to now, so `ls` by date
-sorts instances in backup order. (Node ddb's rm preserves the
-original mtime via chstat, which is close to but not exactly
-the stamp.)
+sorts instances in backup order.
 
 Restore puts back each file's recorded mode and mtime (atime is set
 to now), as Node ddb's chstat does, and directory mode and mtime
@@ -600,26 +591,25 @@ What v2 fixes over v1:
   one index upload. Node is 2–3 round trips per file.
 - **Hash-checked uploads.** Each blob lands in a temp file, is
   inflated and hash-checked, and only then renamed into place;
-  an aborted or corrupt upload cannot poison a hash. Node
-  stores whatever arrives at the final blob path unchecked.
+  an aborted or corrupt upload cannot poison a hash. (Node
+  servers do the same since 2026-12-31.)
   The index is stored only after the server checks every blob
   it references is present and good, and batch has reports a
   corrupt blob as missing so the client re-uploads and heals it.
 - **Remote cat/rm/clean with local semantics.** Preview by
   default, `--yes` to delete, refuse while a backup is running.
-  Node has no remote cat/rm at all (its client crashes after
-  login) and its remote clean deletes immediately, whole store,
-  no preview.
+  Current Node servers support the same via their own client;
+  this client does not speak cat/rm over v1 yet and refuses
+  cleanly, while clean previews/deletes via POST /clean.
 - **Fail-closed auth**, above.
 
-Against a Node (v1) server the client inherits Node's limits
-and says so in the fallback warning: backup/restore/list/verify
-work, cat and rm are refused cleanly instead of crashing, clean
-preview is refused (only `--yes` triggers Node's immediate
-whole-store delete), and uploads are not hash-checked by that
-server (the client re-hashes while uploading and fails the
-backup if the source changed mid-upload; a rerun with
-`--check-hash` repairs the blob).
+Against a Node (v1) server: backup/restore/list/verify work,
+clean previews by default and deletes only under `--yes`
+(POST /clean; an old Node server without that endpoint fails
+the clean rather than deleting), and cat/rm are refused cleanly
+by this client. Current Node servers require auth.json, check
+uploads against their hash, and heal missing/corrupt blobs on
+rerun, matching the local semantics above.
 
 The server is single-threaded, one request per connection:
 batch-shaped requests make that a non-issue for backups, and
