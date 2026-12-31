@@ -57,7 +57,7 @@ pub fn parse_index_text(index_text: str) -> Index needs { std.sys.Stdio } fails 
             continue
         }
         if line.starts_with("SOURCE ") {
-            source_root = line[7..line.len()].clone()
+            source_root = parse_source_root(line[7..line.len()].clone())
             continue
         }
         let .Some(entry) = parse_entry(line) else {

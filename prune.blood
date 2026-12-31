@@ -301,7 +301,7 @@ pub fn index_stats_json(stats: IndexStats) -> str {
 pub fn format_index_text(index: Index, kept_entries: Vec<Entry>) -> str {
     let index_text = "V2 type mode ctime mtime - size hash variant path\n"
     if !index.source_root.is_empty() {
-        index_text.push("SOURCE ${index.source_root}\n")
+        index_text.push("SOURCE ${format_source_root(index.source_root)}\n")
     }
     for entry in kept_entries {
         append_entry(mut index_text, entry)

@@ -911,7 +911,7 @@ priv fn remote_backup_v2(options: Options, session: RemoteSession) -> u8 needs {
     if !options.terse {
         std.sys.Stdio.eprintln("Backing up ${options.source_dir} to ${session.destination.display} (set $set_name, v2)...")
     }
-    let index_text = "V2 type mode ctime mtime - size hash variant path\nSOURCE ${options.source_dir}\n"
+    let index_text = "V2 type mode ctime mtime - size hash variant path\nSOURCE ${format_source_root(options.source_dir)}\n"
     let stats = new_stats()
     remote_walk_v2(options.source_dir, "", mut run, mut stats, mut index_text)?
     // Batch has: one request for every candidate blob. The server

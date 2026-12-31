@@ -95,7 +95,7 @@ pub fn backup(source_dir: str, destination: str, set_name: str, move filter_rule
     if path_is_same_or_inside(destination, source_dir) {
         std.sys.Stdio.eprintln("note: destination is inside the source; it will be skipped, not backed up into itself")
     }
-    let index_text = "V2 type mode ctime mtime - size hash variant path\nSOURCE $source_dir\n"
+    let index_text = "V2 type mode ctime mtime - size hash variant path\nSOURCE ${format_source_root(source_dir)}\n"
     // The running index exists from the start and is refreshed as the
     // walk goes, so an interrupted backup leaves evidence of how far
     // it got instead of an empty backups/ folder. It has no STATUS
@@ -335,7 +335,7 @@ pub fn load_previous_backup(destination: str, set_name: str, source_dir: str) ->
     let .Ok(previous_index_text) = decoded_previous_index else { return (true, previous_backup_time, previous_entries) }
     for index_line in previous_index_text.lines() {
         if index_line.starts_with("SOURCE ") {
-            let previous_source = index_line[7..index_line.len()].clone()
+            let previous_source = parse_source_root(index_line[7..index_line.len()].clone())
             previous_source_matches = normalized_path(previous_source) == normalized_path(source_dir)
             continue
         }

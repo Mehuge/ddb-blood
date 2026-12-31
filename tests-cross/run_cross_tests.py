@@ -59,6 +59,10 @@ class CaseFailure(Exception):
     """Raised by a case when an expectation is not met."""
 
 
+class CaseSkip(Exception):
+    """Raised by a case that cannot run on this platform."""
+
+
 def check(condition, message):
     if not condition:
         raise CaseFailure(message)
@@ -289,6 +293,76 @@ def case_cross_backup_verify_restore(context, writer, reader):
                       "cross restore %s -> %s" % (writer.name, reader.name))
     # And the writer must still be happy with its own store afterwards.
     writer.verify_expect_clean(destination)
+
+
+def make_newline_source(root):
+    """A source directory whose name contains a newline, which
+    breaks a plain SOURCE line in the index. POSIX only: Windows
+    file names cannot contain a newline."""
+    source = root / "line one\nline two"
+    write_file(source / "notes.txt", "newline source\n")
+    write_file(source / "sub" / "deep.txt", "deep\n")
+    return source
+
+
+def check_source_line_is_quoted(destination, what):
+    index_text = (destination / "backups" / "default.current").read_text(
+        encoding="utf-8")
+    source_lines = [line for line in index_text.splitlines()
+                    if line.startswith("SOURCE ")]
+    check(len(source_lines) == 1,
+          "expected one SOURCE line (%s), got %r" % (what, source_lines))
+    quoted = source_lines[0][len("SOURCE "):]
+    check(quoted.startswith('"') and "\\n" in quoted,
+          "SOURCE root not JSON-quoted (%s): %r" % (what, source_lines[0]))
+    check("\n" in json.loads(quoted),
+          "SOURCE root lost its newline (%s): %r" % (what, quoted))
+
+
+def case_newline_in_source_path(context, impl):
+    """Backup, verify, restore --force and a second (reuse) backup
+    from a source directory with a newline in its name."""
+    if os.name == "nt":
+        raise CaseSkip("newline in directory name is POSIX-only")
+    case_dir = context.fresh_dir("newline-source-" + impl.name)
+    source = make_newline_source(case_dir)
+    destination = case_dir / "destination"
+    impl.backup(destination, source)
+    check_source_line_is_quoted(destination, impl.name)
+    impl.verify_expect_clean(destination)
+    # Second backup: previous SOURCE must decode to the same root
+    # or incremental reuse silently turns off.
+    second = impl.backup(destination, source, extra=("--verbose",))
+    check("a+" not in second.stdout,
+          "second backup re-added files (%s):\n%s"
+          % (impl.name, second.stdout))
+    # Restore --force writes over the recorded SOURCE root.
+    write_file(source / "notes.txt", "tampered\n")
+    impl.run_expect_success(
+        ["restore", destination, "--force", "--set-name", "default",
+         "--when", "current"], "restore --force")
+    check((source / "notes.txt").read_text(encoding="utf-8")
+          == "newline source\n",
+          "restore --force did not heal notes.txt (%s)" % impl.name)
+
+
+def case_cross_newline_in_source_path(context, writer, reader):
+    """Each implementation reads the other's index when the SOURCE
+    root contains a newline."""
+    if os.name == "nt":
+        raise CaseSkip("newline in directory name is POSIX-only")
+    case_dir = context.fresh_dir(
+        "cross-newline-%s-to-%s" % (writer.name, reader.name))
+    source = make_newline_source(case_dir)
+    destination = case_dir / "destination"
+    restored = case_dir / "restored"
+    writer.backup(destination, source)
+    check_source_line_is_quoted(destination, writer.name)
+    reader.verify_expect_clean(destination)
+    reader.restore(destination, restored)
+    check_trees_match(source, restored,
+                      "cross newline restore %s -> %s"
+                      % (writer.name, reader.name))
 
 
 def case_large_files(context, impl):
@@ -1861,6 +1935,9 @@ CASES = [
     ("abort then rerun", "single", case_abort_then_rerun),
     ("hand-restore blob with gzip", "single", case_hand_restore_blob_with_gzip),
     ("index is human readable", "single", case_index_is_human_readable),
+    ("newline in source path", "single", case_newline_in_source_path),
+    ("cross newline in source path", "cross",
+     case_cross_newline_in_source_path),
     ("GOLDEN cross backup/verify/restore", "cross",
      case_cross_backup_verify_restore),
     ("GOLDEN cross large files", "cross", case_cross_large_files),
@@ -2034,6 +2111,10 @@ def main(argv=None):
             continue
         try:
             run_case(context)
+        except CaseSkip as error:
+            print("SKIP  %s\n      %s" % (label, error))
+            skipped += 1
+            continue
         except Exception as error:  # CaseFailure or an unexpected error
             if divergence:
                 print("XFAIL %s\n      known divergence: %s\n      %s"

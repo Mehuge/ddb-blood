@@ -325,7 +325,12 @@ Evidence: `lib/hash-filesystem-v5.js`, `lib/backup-log.js`,
   ```
   Mode is octal including file-type bits (e.g. `100644`, `40755`).
   Times are ISO-8601 UTC with milliseconds. Path is JSON-quoted with `/`
-  separators. The root directory entry has path `""`. Stats JSON keys:
+  separators. The root directory entry has path `""`. The SOURCE root
+  is plain text, except a root containing a newline/CR (or starting
+  with a quote) is JSON-quoted like entry paths, so the line-based
+  format survives it; both implementations write and read that
+  encoding, and normal roots stay byte-identical to older indexes.
+  Stats JSON keys:
   `skipped, folders, files, bytes, backedUp{files,bytes}, took` (ms).
 
 ## Compatibility checks actually run
