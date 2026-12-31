@@ -3,11 +3,11 @@ namespace ddb_blood
 pub fn usage() -> str {
     """
 ddb (Blood rewrite, hash-v5)
-  ddb backup  DEST --source SRC [--source SRC]... [--set-name NAME] [--exclude PATTERN] [--include PATTERN]... [--comment TEXT] [--deep-scan] [--check-hash] [--verbose] [--terse]
+  ddb backup  DEST --source SRC [--source SRC]... [--set-name NAME] [--exclude PATTERN] [--include PATTERN]... [--comment TEXT] [--verify] [--compare] [--fast] [--deep-scan] [--check-hash] [--verbose] [--terse]
                --exclude/--include after a --source apply to that source only;
                before any --source they apply to every source
   ddb restore DEST [--output DIR] [--force] [--set-name NAME] [--when current|STAMP] [--exclude PATTERN] [--include PATTERN]... [--verbose]
-  ddb verify  DEST [--set-name NAME] [--when current|STAMP] [--verbose]
+  ddb verify  DEST [--set-name NAME] [--when current|STAMP] [--compare] [--compare-with DIR] [--verbose]
   ddb list    DEST [--set-name NAME] [--when current|STAMP] [--exclude PATTERN] [--include PATTERN]...
   ddb cat     DEST [--set-name NAME] [--when current|STAMP] PATH...
   ddb clean   DEST [--dry-run] [--yes]
@@ -67,6 +67,18 @@ pub struct Options {
     // Backup comment (--comment), written as a "# text" line
     // after the index header, as in Node ddb. Empty means none.
     pub comment: str
+    // --verify on backup: verify the instance after backing up.
+    // --compare implies it and also compares each file against
+    // its original (verify command too); --compare-with DIR
+    // compares against that folder instead of the SOURCE roots
+    // and implies --compare. --fast is accepted for Node
+    // compatibility; hash-v5 blobs are content-addressed and
+    // Blood checks an existing blob before trusting it either
+    // way, so it changes nothing here.
+    pub verify_after_backup: bool
+    pub compare: bool
+    pub compare_with: str
+    pub fast: bool
     pub access_key: str
     pub require_v2: bool
     // Server: listen port and bind address.
@@ -103,6 +115,10 @@ pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
         yes: false,
         dry_run: false,
         comment: "",
+        verify_after_backup: false,
+        compare: false,
+        compare_with: "",
+        fast: false,
         access_key: "",
         require_v2: false,
         port: 4444,
@@ -149,6 +165,22 @@ pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
             argument_index += 1
             continue
         }
+        if argument == "--verify" {
+            options.verify_after_backup = true
+            argument_index += 1
+            continue
+        }
+        if argument == "--compare" {
+            options.compare = true
+            options.verify_after_backup = true
+            argument_index += 1
+            continue
+        }
+        if argument == "--fast" {
+            options.fast = true
+            argument_index += 1
+            continue
+        }
         if argument == "--require-v2" {
             options.require_v2 = true
             argument_index += 1
@@ -186,6 +218,11 @@ pub fn parse_args(arguments: Vec<str>) -> Option<Options> {
                 "--exclude" => add_filter_rule(mut options, move exclude_rule(flag_value)),
                 "--include" => add_filter_rule(mut options, move include_rule(flag_value)),
                 "--comment" => options.comment = flag_value.clone(),
+                "--compare-with" => {
+                    options.compare_with = flag_value.clone()
+                    options.compare = true
+                    options.verify_after_backup = true
+                },
                 "--access-key" => options.access_key = flag_value.clone(),
                 "--bind" => options.bind_address = flag_value.clone(),
                 "--tls-cert" => options.tls_cert_path = flag_value.clone(),
@@ -283,12 +320,20 @@ pub fn run(arguments: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, Ownersh
             std.sys.Stdio.eprintln("error: backup needs DEST --source SRC")
             return 2
         }
-        return backup(options.sources, options.global_filter_rules, options.destination, set_name_or_default(options), options.comment, BackupFlags {
+        let backup_exit_code = backup(options.sources, options.global_filter_rules, options.destination, set_name_or_default(options), options.comment, BackupFlags {
             deep_scan: options.deep_scan,
             verbose: options.verbose,
             terse: options.terse,
             check_hash: options.check_hash,
         })?
+        if backup_exit_code != 0 || !options.verify_after_backup {
+            return backup_exit_code
+        }
+        // --verify / --compare: verify the instance just written,
+        // comparing against the originals under --compare.
+        options.set_name = .Some(set_name_or_default(options))
+        options.when = .Some("current")
+        return verify(options)?
     }
     if options.command == "restore" {
         if options.destination.is_empty() {
@@ -448,4 +493,17 @@ test "parse args comment" {
     assert options.comment == "Before refactor"
     let .Some(bare) = parse_args(["backup", "/dest", "--source", "/src"]) else { assert false }
     assert bare.comment == ""
+}
+
+test "parse args compare and verify" {
+    let .Some(compare) = parse_args(["backup", "/dest", "--source", "/src", "--compare"]) else { assert false }
+    assert compare.compare
+    assert compare.verify_after_backup
+    let .Some(verify) = parse_args(["backup", "/dest", "--source", "/src", "--verify", "--fast"]) else { assert false }
+    assert verify.verify_after_backup
+    assert !verify.compare
+    assert verify.fast
+    let .Some(with) = parse_args(["verify", "/dest", "--compare-with", "/restored"]) else { assert false }
+    assert with.compare
+    assert with.compare_with == "/restored"
 }

@@ -538,6 +538,10 @@ priv fn server_command_options(destination: str, yes: bool) -> Options {
         yes: yes,
         dry_run: !yes,
         comment: "",
+        verify_after_backup: false,
+        compare: false,
+        compare_with: "",
+        fast: false,
         access_key: "",
         require_v2: false,
         port: 4444,
@@ -751,7 +755,7 @@ priv fn server_verify(mut state: ServerState, mut connection: HttpConnection, re
         return
     }
     let report = ""
-    let exit_code = verify_selected_instances(state.store, selected, options.verbose, mut report)?
+    let exit_code = verify_selected_instances(state.store, selected, options, mut report)?
     server_reply(mut connection, if exit_code == 0 { 200 } else { 409 }, report)?
 }
 

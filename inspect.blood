@@ -383,6 +383,12 @@ pub fn verify_report(options: Options, mut report: str) -> u8 needs { std.sys.Fs
         return 2
     }
     let .Some(store) = require_store(options.destination, false)? else { return 1 }
+    if options.compare && options.set_name.is_none() && options.when.is_none() {
+        // Node silently fscks the whole store and ignores
+        // --compare there; comparing needs an instance, so say so.
+        std.sys.Stdio.eprintln("error: verify --compare needs --set-name or --when")
+        return 2
+    }
     let instances = list_instances(store.destination)?
     match verify_scope(options.set_name, options.when, instances) {
         .WholeStore => fsck_store_report(store, options.verbose, mut report)?,
@@ -390,11 +396,11 @@ pub fn verify_report(options: Options, mut report: str) -> u8 needs { std.sys.Fs
             std.sys.Stdio.eprintln("error: no backup instance matches in ${options.destination}")
             1
         },
-        .Instances(selected) => verify_selected_instances(store, selected, options.verbose, mut report)?,
+        .Instances(selected) => verify_selected_instances(store, selected, options, mut report)?,
     }
 }
 
-pub fn verify_selected_instances(store: Store, selected: Vec<InstanceRef>, verbose: bool, mut report: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+pub fn verify_selected_instances(store: Store, selected: Vec<InstanceRef>, options: Options, mut report: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let any_bad = false
     for instance in selected {
         if selected.len() > 1 {
@@ -405,7 +411,7 @@ pub fn verify_selected_instances(store: Store, selected: Vec<InstanceRef>, verbo
             any_bad = true
             continue
         }
-        let bad_count = verify_instance(store, instance, verbose, mut report)?
+        let bad_count = verify_instance(store, instance, options, mut report)?
         if bad_count > 0 {
             any_bad = true
         }
@@ -416,17 +422,45 @@ pub fn verify_selected_instances(store: Store, selected: Vec<InstanceRef>, verbo
     0
 }
 
+// --compare: the original file (under --compare-with when
+// given, else under the entry's SOURCE root) must still hash to
+// the index entry, Node's byte-for-byte compare by hash. A
+// missing original is DELETED and a changed one CHANGED, in
+// Node's wording; both count bad.
+pub fn entry_matches_original(store: Store, entry: Entry, compare_with: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let original_root = entry.source_root.clone()
+    if !compare_with.is_empty() {
+        original_root = compare_with.clone()
+    }
+    let original_path = join_path(original_root, entry.path)
+    let original_stat = try std.sys.Fs.stat(original_path)
+    if original_stat is .Err(_) {
+        std.sys.Stdio.eprintln("DELETED ${entry.hash} ${entry.variant} ${entry.size} ${entry.path}")
+        return false
+    }
+    let .Ok(stat) = original_stat else { return false }
+    if stat.len != entry.size {
+        std.sys.Stdio.eprintln("CHANGED ${entry.hash} ${entry.variant} ${entry.size} ${entry.path}")
+        return false
+    }
+    if hash_file(original_path, entry.size, store.chunk_size)? != entry.hash {
+        std.sys.Stdio.eprintln("CHANGED ${entry.hash} ${entry.variant} ${entry.size} ${entry.path}")
+        return false
+    }
+    true
+}
+
 // Check every file entry of one instance against its blob, in the
 // output shape verify has always had: verbose SOURCE/OK lines on
 // stdout, MISSING/CORRUPT on stderr, one summary line. Returns how
 // many files were bad.
-priv fn verify_instance(store: Store, instance: InstanceRef, verbose: bool, mut report: str) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+priv fn verify_instance(store: Store, instance: InstanceRef, options: Options, mut report: str) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let index = read_index_instance(store.destination, instance)?
     let ok_count: u64 = 0
     let bad_count: u64 = 0
     let reported_source_root = ""
     for entry in index.entries {
-        if verbose && entry.source_root != reported_source_root {
+        if options.verbose && entry.source_root != reported_source_root {
             report.push("SOURCE ${entry.source_root}\n")
             reported_source_root = entry.source_root.clone()
         }
@@ -435,7 +469,11 @@ priv fn verify_instance(store: Store, instance: InstanceRef, verbose: bool, mut 
         }
         let checked_blob = inflate_blob(store, entry.hash, entry.size, .None, "")?
         if checked_blob is .Good {
-            if verbose {
+            if options.compare && !entry_matches_original(store, entry, options.compare_with)? {
+                bad_count += 1
+                continue
+            }
+            if options.verbose {
                 report.push("OK ${entry.hash} ${entry.variant} ${entry.size} ${entry.path}\n")
             }
             ok_count += 1

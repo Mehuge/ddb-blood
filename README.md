@@ -48,6 +48,20 @@ a `# TEXT` line after the index header (single line only; Node
 ddb currently writes `# undefined` there, a bug in its
 writeCommentEntry call, which this reads tolerantly).
 
+`backup --verify` verifies the instance after backing up;
+`--compare` implies it and also compares every file against
+its original (hash against the index entry), as does
+`verify --compare`; `verify --compare-with DIR` compares
+against that folder instead of the SOURCE roots (a restored
+copy, say) and implies `--compare`. A changed original reports
+CHANGED, a missing one DELETED, both non-zero exit, in Node's
+wording. `--compare` needs a named instance and a local
+destination: Node silently ignores it in a whole-store fsck
+and remotely, this refuses loudly instead. `--fast` is
+accepted for Node compatibility and changes nothing: hash-v5
+blobs are content-addressed and an existing blob is checked
+before it is trusted either way.
+
 Options: `--set-name NAME`, `--when current|STAMP`
 (restore/verify/list/cat/rm), `--exclude PATTERN` /
 `--include PATTERN` (repeatable, interleaved in argument order;

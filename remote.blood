@@ -361,6 +361,13 @@ pub fn remote_logout(session: RemoteSession) needs { std.sys.Net, std.sys.Dns, s
 // Dispatch one remote command. Stage 1 speaks v1; v2 commands
 // arrive with the v2 server.
 pub fn remote_command(options: Options) -> u8 needs { std.sys.Fs, std.sys.FsSys, OwnershipSys, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { std.sys.IoError, std.Malformed, std.os.Errno, tls.Error } {
+    if options.compare {
+        // The originals are on this machine and the blobs on the
+        // server; Node silently ignores --compare remotely.
+        // Refuse rather than pretend.
+        std.sys.Stdio.eprintln("error: --compare is not supported for a remote destination; verify locally or restore and compare")
+        return 2
+    }
     let .Some(session) = connect_remote(options)? else { return 1 }
     let exit_code = try {
         let code: u8 = 1
@@ -384,7 +391,14 @@ pub fn remote_command(options: Options) -> u8 needs { std.sys.Fs, std.sys.FsSys,
 
 priv fn remote_command_v1(options: Options, session: RemoteSession) -> u8 needs { std.sys.Fs, std.sys.FsSys, OwnershipSys, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Stdio, std.sys.Random, tls.Tls } fails { std.sys.IoError, std.Malformed, std.os.Errno, tls.Error } {
     if options.command == "backup" {
-        return remote_backup_v1(options, session)?
+        let backup_exit_code = remote_backup_v1(options, session)?
+        if backup_exit_code != 0 || !options.verify_after_backup {
+            return backup_exit_code
+        }
+        let verify_options = options.clone()
+        verify_options.set_name = .Some(set_name_or_default(options))
+        verify_options.when = .Some("current")
+        return remote_verify_v1(verify_options, session)?
     }
     if options.command == "restore" {
         return remote_restore_v1(options, session)?
@@ -1008,7 +1022,14 @@ test "url segment encoding" {
 
 priv fn remote_command_v2(options: Options, session: RemoteSession) -> u8 needs { std.sys.Fs, std.sys.FsSys, OwnershipSys, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, tls.Tls } fails { std.sys.IoError, std.Malformed, std.os.Errno, tls.Error } {
     if options.command == "backup" {
-        return remote_backup_v2(options, session)?
+        let backup_exit_code = remote_backup_v2(options, session)?
+        if backup_exit_code != 0 || !options.verify_after_backup {
+            return backup_exit_code
+        }
+        let verify_options = options.clone()
+        verify_options.set_name = .Some(set_name_or_default(options))
+        verify_options.when = .Some("current")
+        return remote_verify_v2(verify_options, session)?
     }
     if options.command == "restore" {
         return remote_restore_v2(options, session)?

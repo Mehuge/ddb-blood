@@ -559,6 +559,62 @@ def case_cross_backup_comment(context, writer, reader):
                       % (writer.name, reader.name))
 
 
+
+def case_verify_compare(context, impl):
+    case_dir = context.fresh_dir("compare-" + impl.name)
+    source = make_basic_source(case_dir / "source")
+    destination = case_dir / "destination"
+    # backup --compare verifies against the originals it just read.
+    impl.backup(destination, source, extra=["--compare"])
+    # verify --compare passes while originals are untouched.
+    completed = impl.run(["verify", destination, "--set-name", "default",
+                          "--when", "current", "--compare"])
+    check(completed.returncode == 0,
+          "verify --compare clean (%s) exited %d\n%s\n%s"
+          % (impl.name, completed.returncode, completed.stdout,
+             completed.stderr))
+    # Changed original: CHANGED, non-zero exit.
+    write_file(source / "notes.txt", "tampered original\n")
+    completed = impl.run(["verify", destination, "--set-name", "default",
+                          "--when", "current", "--compare"])
+    check(completed.returncode != 0,
+          "verify --compare changed original (%s) exited 0" % impl.name)
+    check("CHANGED" in completed.stdout + completed.stderr,
+          "verify --compare changed (%s) output:\n%s\n%s"
+          % (impl.name, completed.stdout, completed.stderr))
+    # Deleted original: DELETED, non-zero exit.
+    (source / "notes.txt").unlink()
+    completed = impl.run(["verify", destination, "--set-name", "default",
+                          "--when", "current", "--compare"])
+    check(completed.returncode != 0
+          and "DELETED" in completed.stdout + completed.stderr,
+          "verify --compare deleted (%s) rc=%d output:\n%s\n%s"
+          % (impl.name, completed.returncode, completed.stdout,
+             completed.stderr))
+    # --compare-with a restored copy passes.
+    restored = case_dir / "restored"
+    impl.restore(destination, restored)
+    completed = impl.run(["verify", destination, "--set-name", "default",
+                          "--when", "current",
+                          "--compare-with", restored])
+    check(completed.returncode == 0,
+          "verify --compare-with restored (%s) exited %d\n%s\n%s"
+          % (impl.name, completed.returncode, completed.stdout,
+             completed.stderr))
+
+
+def case_backup_verify_and_fast(context, impl):
+    case_dir = context.fresh_dir("backup-verify-" + impl.name)
+    source = make_basic_source(case_dir / "source")
+    destination = case_dir / "destination"
+    completed = impl.backup(destination, source,
+                            extra=["--verify", "--fast"])
+    check("Verified" in completed.stdout + completed.stderr,
+          "backup --verify (%s) output:\n%s\n%s"
+          % (impl.name, completed.stdout, completed.stderr))
+    impl.verify_expect_clean(destination)
+
+
 def case_glob_anchoring(context, impl):
     """Gitignore-style anchoring, ruled 2026-12-31, both
     implementations identical: a pattern with no slash (trailing
@@ -2256,6 +2312,8 @@ CASES = [
     ("excludes + include override", "single", case_excludes_and_include_override),
     ("multiple sources", "single", case_multiple_sources),
     ("backup comment", "single", case_backup_comment),
+    ("verify compare", "single", case_verify_compare),
+    ("backup verify and fast", "single", case_backup_verify_and_fast),
     ("cross multiple sources", "cross", case_cross_multiple_sources),
     ("cross backup comment", "cross", case_cross_backup_comment),
     ("glob anchoring gitignore-style", "single",
